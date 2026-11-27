@@ -1,6 +1,7 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { AgentEndEvent, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { matchesKey, truncateToWidth } from "@oh-my-pi/pi-tui";
+import { decodeKey } from "@oh-my-pi/pi-tui/driver/input/keys";
+import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { classifyFailure, recoveryDelay, type RecoveryFailure } from "./recovery-policy";
 
 const STATUS_KEY = "gskd-recovery";
@@ -90,7 +91,7 @@ export default function taskRecovery(pi: ExtensionAPI): void {
 		ctx.ui.setWidget(STATUS_KEY, (_tui, theme) => ({
 			render(width) {
 				if (width <= 0) return [];
-				return [truncateToWidth(theme.fg("warning", "Recovery") + theme.fg("dim", detail), width)];
+				return [truncate(theme.fg("warning", "Recovery") + theme.fg("dim", detail), width)];
 			},
 		}), { placement: "aboveEditor" });
 	}
@@ -265,7 +266,8 @@ export default function taskRecovery(pi: ExtensionAPI): void {
 		unsubscribeInput = undefined;
 		if (ctx.agent.kind === "main" && ctx.mode === "tui") {
 			unsubscribeInput = ctx.ui.onTerminalInput(data => {
-				if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c")) {
+				const key = decodeKey(data, { kitty: false, backspaceIsCtrl: false });
+				if (key && key.kind !== "release" && (key.id === "escape" || key.id === "ctrl+c")) {
 					invalidate(ctx, "cancelled by terminal input");
 				}
 				// Observe only: never consume or rewrite normal terminal input.
@@ -285,7 +287,7 @@ export default function taskRecovery(pi: ExtensionAPI): void {
 		if (!/^\/gskd-recovery(?:\s|$)/.test(event.text.trim())) invalidate(ctx, "superseded by user input");
 	});
 	pi.on("before_agent_start", (event, ctx) => {
-		// OMP 18.12 custom-only turns bypass this hook. Also protect hosts that emit it.
+		// A recovery submission must not invalidate its own continuation.
 		if (recovery?.submittedAttempt !== undefined && event.prompt === RECOVERY_PROMPT) return;
 		invalidate(ctx, "new user turn");
 	});

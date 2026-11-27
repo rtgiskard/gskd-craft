@@ -39,8 +39,7 @@ export default function sessionExport(pi: ExtensionAPI): void {
 				const session = ctx.sessionManager;
 				const sessionId = session.getSessionId();
 				ctx.ui.notify("Saving current session before export…", "info");
-				// The context type omits the host's public persistence method.
-				if (!("ensureOnDisk" in session) || typeof session.ensureOnDisk !== "function" || !session.getSessionFile()) {
+				if (!session.getSessionFile()) {
 					throw new Error("Current session does not support persistent storage; export cancelled.");
 				}
 				if (session.getEntries().length) await session.ensureOnDisk();

@@ -1,7 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { isKittyProtocolActive, setKittyProtocolActive } from "@oh-my-pi/pi-tui";
 import taskRecovery from "../extensions/task-recovery";
 
 type Handler = (event: Record<string, unknown>, ctx: ExtensionContext) => unknown;
@@ -207,20 +206,21 @@ test("ordinary terminal input is observed without consuming or cancelling recove
 }));
 
 for (const data of ["\u001b[27u", "\u001b[27;1u", "\u001b[99;5u", "\u001b[99;5:1u", "\u001b[99;5:2u", "\u001b[27;5;99~"]) {
-	test(`host key decoding cancels recovery for ${JSON.stringify(data)}`, () => {
-		const kittyWasActive = isKittyProtocolActive();
-		setKittyProtocolActive(true);
-		try {
-			withHarness(h => {
-				h.stop();
-				expect(h.terminal(data)).toBeUndefined();
-				h.advance(600_000);
-				expect(h.sent).toHaveLength(0);
-				expect(h.timers).toBe(0);
-			});
-		} finally { setKittyProtocolActive(kittyWasActive); }
-	});
+	test(`host key decoding cancels recovery for ${JSON.stringify(data)}`, () => withHarness(h => {
+		h.stop();
+		expect(h.terminal(data)).toBeUndefined();
+		expect(h.timers).toBe(0);
+		h.advance(600_000);
+		expect(h.sent).toHaveLength(0);
+	}));
 }
+
+test("a Kitty key release does not cancel a pending recovery", () => withHarness(h => {
+	h.stop();
+	expect(h.terminal("\u001b[99;5:3u")).toBeUndefined();
+	h.fireNext();
+	expect(h.sent).toHaveLength(1);
+}));
 
 test("pasted text containing a Ctrl-C byte is not a Ctrl-C keypress", () => withHarness(h => {
 	h.stop();

@@ -98,7 +98,7 @@ async function fixture(respond: (request: WireRequest, index: number) => Respons
 	const results: Array<{ id?: string; status: string }> = [];
 	const client = new RpcClient({
 		provider: "gskd-local-test", model: "recovery-test", cwd: root,
-		args: ["--no-session", "--no-title", "--no-ui", "--no-extensions", "--no-skills", "--no-rules", "--no-lsp", "--no-tools",
+		args: ["--no-session", "--no-title", "--no-ui", "--no-extensions", "--no-skills", "--no-rules", "--no-lsp", "--tools", "bash",
 			"--trusted-extension", extension],
 		customTools: tools?.(root),
 		spawn(args) {

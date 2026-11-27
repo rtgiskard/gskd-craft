@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { expandPath, resolveToCwd } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
-import { truncateToWidth, visibleWidth } from "@oh-my-pi/pi-tui";
+import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { realpath } from "node:fs/promises";
 import { basename, isAbsolute, relative, resolve } from "node:path";
 
@@ -255,7 +255,7 @@ export default function worktreeLocation(pi: ExtensionAPI): void {
 
 	function awaitingInput(): boolean {
 		for (const call of calls.values()) {
-			if (call.confirmed && !call.receipt && call.sequence === selectedSequence) return true;
+			if (call.confirmed && !call.receipt && !call.identityWarning && call.sequence === selectedSequence) return true;
 		}
 		return false;
 	}
@@ -270,7 +270,7 @@ export default function worktreeLocation(pi: ExtensionAPI): void {
 		ctx.ui.setWidget(WIDGET_KEY, (_tui, theme) => ({
 			render(width) {
 				if (width <= 0) return [];
-				const clipped = truncateToWidth(text, width);
+				const clipped = truncate(text, width);
 				return [" ".repeat(Math.max(0, width - visibleWidth(clipped))) + theme.fg("dim", clipped)];
 			},
 			dispose() {
@@ -362,7 +362,7 @@ export default function worktreeLocation(pi: ExtensionAPI): void {
 		inputOwners.set(input, owner === undefined || owner === call ? call : null);
 	}
 
-	function capture(ctx: ExtensionContext, toolCallId: string, input: unknown, phase: "called" | "started"): ObservedCall {
+	function capture(ctx: ExtensionContext, toolCallId: string, input: unknown, phase: "called" | "started"): void {
 		let call = calls.get(toolCallId);
 		if (call?.[phase]) { retire(toolCallId, call); call = undefined; }
 		if (!call) {
@@ -372,7 +372,6 @@ export default function worktreeLocation(pi: ExtensionAPI): void {
 		}
 		call[phase] = true;
 		rememberInput(input, call);
-		return call;
 	}
 
 	function receiptOwner(ctx: ExtensionContext, toolCallId: string, input: object): ObservedCall | undefined {
@@ -397,6 +396,7 @@ export default function worktreeLocation(pi: ExtensionAPI): void {
 			if (!call.identityWarning) {
 				call.identityWarning = true;
 				notify(ctx, `Worktree location not updated: bash receipt ${JSON.stringify(toolCallId)} has ambiguous invocation identity after input replacement and call-ID reuse. The SDK must supply an immutable invocation token.`, true);
+				render(ctx);
 			}
 			return;
 		}
@@ -496,17 +496,10 @@ export default function worktreeLocation(pi: ExtensionAPI): void {
 		if (active(ctx) && event.toolName === "bash") capture(ctx, event.toolCallId, event.args, "started");
 	});
 	pi.on("tool_execution_update", (event, ctx) => {
-		if (!active(ctx)) return;
+		if (!active(ctx) || event.toolName !== "bash") return;
 		const call = calls.get(event.toolCallId);
-		let input = event.args;
 		if (!call || call.receipt) return;
-		if (event.toolName === "write") {
-			const partial = event.partialResult;
-			const details = object(partial) && object(partial.details) ? partial.details : undefined;
-			const xdev = details?.xdev;
-			if (!object(xdev) || xdev.tool !== "bash" || xdev.mode !== "execute") return;
-			input = xdev.args;
-		} else if (event.toolName !== "bash") return;
+		const input = event.args;
 		const owner = object(input) ? inputOwners.get(input) : undefined;
 		if (owner !== undefined ? owner !== call : retiredCalls.has(event.toolCallId)) return;
 		confirm(ctx, call);

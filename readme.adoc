@@ -17,7 +17,7 @@ omp plugin link .
 链接直接指向源码，无需复制文件，不搬迁现有配置或会话数据。使用命名 profile 时改为 `omp --profile work plugin link .`。
 首次接入或更新仓库后，启动新会话，omp 会发现技能并加载扩展。
 
-扩展默认跟随 omp 最新版本。
+当前扩展以 omp 19.2.1 为兼容基线，使用 19.2 系列的宿主 TUI API。旧版 omp 请搭配仓库的对应旧版本。
 
 NOTE: `skill-insights` 的自动空闲分析默认开启，会将对话片段发送给当前模型，可能产生费用。不需要时，在 omp 输入框执行 `/gskd-insights analysis off`；开关按 profile 保存，仍会在本地记录 skill 的读取情况。详见 link:docs/omp-extensions.adoc#insights[Skill 使用洞察]。
 

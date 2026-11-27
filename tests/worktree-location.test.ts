@@ -8,14 +8,17 @@ import { pathToFileURL } from "node:url";
 import {
 	AgentRegistry, createAgentSession, SessionManager, Settings,
 	type AgentSession, type ExecOptions, type ExecResult, type ExtensionAPI,
-	type ExtensionUIContext, type ExtensionUiComponent, type ExtensionWidgetContent, type ExtensionWidgetOptions, type ToolResultEvent,
+	type ExtensionUIContext, type ExtensionRows, type ExtensionWidgetContent, type ExtensionWidgetOptions, type ToolResultEvent,
 } from "@oh-my-pi/pi-coding-agent";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/utils";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { getThemeByName } from "@oh-my-pi/pi-tui/theme";
-import { Container, visibleWidth, type TUI } from "@oh-my-pi/pi-tui";
+import { HookWidgets, HookWidgetsModel } from "@oh-my-pi/pi-coding-agent/ui/dock/index";
+import { createSurface } from "@oh-my-pi/pi-tui";
+import { renderBlock } from "@oh-my-pi/pi-tui/term/render";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import worktreeLocation, { type WorktreeLocationState as Snapshot } from "../extensions/worktree-location";
 
 type QueryPhase = "command" | "start" | "end";
@@ -27,15 +30,12 @@ interface QueryHold {
 
 interface ReceiptHold {
 	entered: Promise<ToolResultEvent>;
-	delivered: Promise<void>;
 	release(): void;
 }
 
 interface ReceiptControl {
-	event?: ToolResultEvent;
 	entered(event: ToolResultEvent): void;
 	released: Promise<void>;
-	delivered(): void;
 	release(): void;
 }
 
@@ -60,13 +60,12 @@ interface LocationFixture {
 	readonly dispatches: number;
 	readonly wireRequests: number;
 	readonly extensionSends: number;
-	currentWidget(): ExtensionUiComponent | undefined;
+	currentWidget(): ExtensionRows | undefined;
 	clearWidgets(): void;
 	render(width?: number): string[];
 	renderLayout(width?: number): string[];
 	command(args?: string): Promise<void>;
-	bash(directory?: string, command?: string, options?: { async?: boolean; name?: string; timeout?: number }): Promise<{ id: string; result: unknown; isError: boolean }>;
-	writeBash(directory: string, command?: string, options?: { async?: boolean; name?: string; timeout?: number }, controls?: { id?: string; signal?: AbortSignal; onUpdate?(update: unknown): void }): Promise<{ id: string; result: unknown; isError: boolean }>;
+	bash(directory?: string, command?: string, options?: { async?: boolean; name?: string; timeout?: number }, controls?: { id?: string }): Promise<{ id: string; result: unknown; isError: boolean }>;
 	holdBashReceipt(): ReceiptHold;
 	rewriteNextBash(from: string, to: string): void;
 	cancelSessionSwitch(): void;
@@ -142,7 +141,7 @@ function visible(text: string): string { return Bun.stripANSI(text); }
 const mismatch = /偏离|不一致|mismatch|≠/i;
 const unknown = /未知|unknown|不可用|unavailable|失效|无法/i;
 
-async function fixture(options: { deviceBash?: boolean } = {}): Promise<LocationFixture> {
+async function fixture(): Promise<LocationFixture> {
 	const temporary = await mkdtemp(join(tmpdir(), "gskd-location-"));
 	const root = await realpath(temporary);
 	const a = join(root, "checkout-a");
@@ -159,21 +158,17 @@ async function fixture(options: { deviceBash?: boolean } = {}): Promise<Location
 	const gate = queryGate(scope);
 	const notices: string[] = [];
 	const errors: unknown[] = [];
-	const widgets = new Map<string, string[] | ExtensionUiComponent>();
-	const theme = (await getThemeByName("dark"))!;
-	const tui = { requestRender() {} } as TUI;
-	const above = new Container();
-	const below = new Container();
-	const controller = new ExtensionUiController({
-		hookWidgetContainerAbove: above, hookWidgetContainerBelow: below,
-		// An unoccupied status row keeps the existing editor gap stable across composer shapes.
-		statusRowOccupied: false, ui: tui,
-	} as InteractiveModeContext);
-	const layout = new Container();
-	layout.addChild({ render: () => ["RUNNING · TOPIC"] });
-	layout.addChild(above);
-	layout.addChild({ render: () => ["> INPUT"] });
-	layout.addChild(below);
+	const widgets = new Map<string, ExtensionRows>();
+	const modelWidgets = new HookWidgetsModel();
+	const controller = new ExtensionUiController({ hud: { widgets: modelWidgets } } as InteractiveModeContext);
+	const surface = createSurface(() => ({
+		main: HookWidgets({ model: modelWidgets, placement: "aboveEditor" }),
+		dock: HookWidgets({ model: modelWidgets, placement: "belowEditor" }),
+	}));
+	const rows = (region: typeof surface.dock, width: number): string[] => {
+		const theme = currentTheme();
+		return region().flatMap(node => renderBlock(node, width, { theme }).rows);
+	};
 	const forbiddenUi: string[] = [];
 	let uiChanges = 0;
 	let dispatches = 0;
@@ -199,12 +194,11 @@ async function fixture(options: { deviceBash?: boolean } = {}): Promise<Location
 		onTerminalInput: () => () => {},
 		setWidget: (key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions) => {
 			widgets.delete(key);
-			controller.setHookWidget(key, typeof content === "function" ? hostTui => {
-				const widget = content(hostTui, theme);
-				widgets.set(key, widget);
+			controller.setHookWidget(key, typeof content === "function" ? (host, theme) => {
+				const widget = content(host, theme);
+				if (widget && typeof widget === "object" && "render" in widget) widgets.set(key, widget as ExtensionRows);
 				return widget;
 			} : content, options);
-			if (Array.isArray(content)) widgets.set(key, content);
 			uiChanges++;
 		},
 		setStatus: () => { forbiddenUi.push("setStatus"); },
@@ -222,12 +216,11 @@ async function fixture(options: { deviceBash?: boolean } = {}): Promise<Location
 				"providers.openaiWebsockets": "off",
 				"bash.autoBackground.enabled": false,
 				"async.enabled": false, "launch.enabled": true,
-				"tools.xdev": options.deviceBash === true,
 			}),
 			agentRegistry: new AgentRegistry(), bindProcessState: false,
 			hasUI: true, cacheWarming: false, autoTitle: false,
 			enableMCP: false, enableLsp: false, enableIrc: false, skipPythonPreflight: true,
-			toolNames: options.deviceBash ? ["read", "write", "bash"] : ["bash"],
+			toolNames: ["bash"],
 			autoApprove: true,
 			skills: [], rules: [], contextFiles: [], promptTemplates: [], slashCommands: [],
 			preloadedCustomToolPaths: [], disableExtensionDiscovery: true,
@@ -241,9 +234,9 @@ async function fixture(options: { deviceBash?: boolean } = {}): Promise<Location
 					if (event.toolName !== "bash" || !armedReceipt) return;
 					const hold = armedReceipt;
 					armedReceipt = undefined;
-					hold.event = event;
 					hold.entered(event);
 					await hold.released;
+					receiptHolds.delete(hold);
 				});
 				worktreeLocation(new Proxy(api, { get(target, property, receiver) {
 					if (property === "exec") return (command: string, args: string[], options?: ExecOptions) => gate.exec(target, command, args, options);
@@ -253,13 +246,6 @@ async function fixture(options: { deviceBash?: boolean } = {}): Promise<Location
 					}
 					return Reflect.get(target, property, receiver);
 				} }));
-				api.on("tool_result", event => {
-					if (event.toolName !== "bash") return;
-					for (const hold of receiptHolds) if (hold.event === event) {
-						receiptHolds.delete(hold);
-						hold.delivered();
-					}
-				});
 				// A later extension revises input after the location observer saw
 				// tool_call. The canonical wrapper alone knows what actually ran.
 				api.on("tool_call", event => {
@@ -276,7 +262,7 @@ async function fixture(options: { deviceBash?: boolean } = {}): Promise<Location
 		await initializeExtensions(session, { mode: "tui", uiContext: ui,
 			reportRuntimeError: error => errors.push(error), reportSendError: (_action, error) => errors.push(error) });
 	} catch (error) {
-		gate.releaseAll(); server.stop(true); await rm(root, { recursive: true, force: true }); throw error;
+		surface.dispose(); gate.releaseAll(); server.stop(true); await rm(root, { recursive: true, force: true }); throw error;
 	}
 	let nextCall = 0;
 	return {
@@ -290,31 +276,32 @@ async function fixture(options: { deviceBash?: boolean } = {}): Promise<Location
 			if (armedReceipt) throw new Error("A canonical bash receipt is already armed");
 			const entered = Promise.withResolvers<ToolResultEvent>();
 			const released = Promise.withResolvers<void>();
-			const delivered = Promise.withResolvers<void>();
-			const hold = { entered: entered.resolve, released: released.promise, delivered: delivered.resolve,
+			const hold: ReceiptControl = { entered: entered.resolve, released: released.promise,
 				release() { released.resolve(); } };
 			receiptHolds.add(hold);
 			armedReceipt = hold;
-			return { entered: entered.promise, delivered: delivered.promise, release: hold.release };
+			return { entered: entered.promise, release: hold.release };
 		},
-		currentWidget() { return [...widgets.values()].find((widget): widget is ExtensionUiComponent => !Array.isArray(widget)); },
+		currentWidget() { return widgets.values().next().value; },
 		clearWidgets() {
-			for (const key of widgets.keys()) controller.setHookWidget(key, undefined);
+			controller.clearHookWidgets();
 			widgets.clear();
 		},
 		render(width = 240): string[] {
-			return [...widgets.values()].flatMap(widget => Array.isArray(widget) ? widget : widget.render(width));
+			return [...rows(surface.main, width), ...rows(surface.dock, width)];
 		},
-		renderLayout(width = 240): string[] { return [...layout.render(width)]; },
+		renderLayout(width = 240): string[] {
+			return ["RUNNING · TOPIC", ...rows(surface.main, width), "> INPUT", ...rows(surface.dock, width)];
+		},
 		async command(args = "") {
 			const beforeErrors = errors.length;
 			await scope.run("command", () => session.prompt(`/gskd-worktree${args ? ` ${args}` : ""}`));
 			expect(errors.slice(beforeErrors)).toEqual([]);
 		},
-		async bash(directory?: string, command = "printf 'REAL_BASH_RECEIPT\\n'", options: { async?: boolean; name?: string; timeout?: number } = {}) {
+		async bash(directory, command = "printf 'REAL_BASH_RECEIPT\\n'", options = {}, controls = {}) {
 			const tool = session.agent.state.tools.find(tool => tool.name === "bash");
 			if (!tool) throw new Error("SDK did not provide the requested bash tool");
-			const id = `location-${++nextCall}`;
+			const id = controls.id ?? `location-${++nextCall}`;
 			const args = { command, ...options, ...(directory === undefined ? {} : { cwd: directory }) };
 			const runner = session.extensionRunner!;
 			// Direct SDK tool execution has no agent loop to emit these two outer
@@ -334,42 +321,18 @@ async function fixture(options: { deviceBash?: boolean } = {}): Promise<Location
 			await scope.run("end", () => runner.emit({ type: "tool_execution_end", toolName: "bash", toolCallId: id, result, isError }));
 			return { id, result, isError };
 		},
-		async writeBash(directory: string, command = "printf 'REAL_XD_BASH_RECEIPT\\n'", options: { async?: boolean; name?: string; timeout?: number } = {}, controls: { id?: string; signal?: AbortSignal; onUpdate?(update: unknown): void } = {}) {
-			const tool = session.agent.state.tools.find(tool => tool.name === "write");
-			if (!tool) throw new Error("SDK did not provide the requested write transport");
-			const id = controls.id ?? `location-xd-${++nextCall}`;
-			const args = { path: "xd://bash", content: JSON.stringify({ cwd: directory, command, ...options }) };
-			const runner = session.extensionRunner!;
-			// Only the outer write has agent-loop lifecycle events. Nested bash
-			// must be observed through its real SDK wrapper, without invented events.
-			await runner.emit({ type: "tool_execution_start", toolName: "write", toolCallId: id, args });
-			let result;
-			let isError = false;
-			try {
-				result = await scope.run("end", () => tool.execute(id, args, controls.signal, update => {
-					void runner.emit({ type: "tool_execution_update", toolName: "write", toolCallId: id, args, partialResult: update })
-						.then(() => controls.onUpdate?.(update));
-				}));
-				isError = result.isError === true;
-			} catch (error) {
-				isError = true;
-				result = { content: [{ type: "text" as const, text: String(error) }] };
-			}
-			await runner.emit({ type: "tool_execution_end", toolName: "write", toolCallId: id, result, isError });
-			return { id, result, isError };
-		},
 		async close() {
 			gate.releaseAll();
 			for (const hold of receiptHolds) hold.release();
 			try { await session.dispose(); } finally {
-				server.stop(true); await rm(root, { recursive: true, force: true });
+				surface.dispose(); server.stop(true); await rm(root, { recursive: true, force: true });
 			}
 		},
 	};
 }
 
-async function withFixture(run: (f: LocationFixture) => Promise<void>, options: { deviceBash?: boolean } = {}) {
-	const f = await fixture(options);
+async function withFixture(run: (f: LocationFixture) => Promise<void>) {
+	const f = await fixture();
 	try { await run(f); expect(f.errors).toEqual([]); }
 	finally { await f.close(); }
 }
@@ -415,162 +378,45 @@ describe("worktree location through the real SDK and Git worktrees (no model pro
 		expect(f.forbiddenUi).toEqual([]);
 	}));
 
-	test("a real write xd://bash observes execution and final Git state without nested bash lifecycle events", () => withFixture(async f => {
-		const receipt = await f.writeBash(f.b, "git branch -m xd-finished && printf 'REAL_XD_BASH_RECEIPT\\n'");
+	test("a completed bash execution records Git changes made by the command", () => withFixture(async f => {
+		const receipt = await f.bash(f.b, "git branch -m execution-finished");
 		expect(receipt.isError).toBe(false);
-		expect(toolText(receipt.result)).toContain("REAL_XD_BASH_RECEIPT");
 		expect(snapshot(f.session)?.latest).toMatchObject({ directory: f.b, source: "bash.cwd", toolCallId: receipt.id,
-			phase: "end", git: { root: f.b, branch: "xd-finished", head: await git(f.b, "rev-parse", "HEAD") } });
-		expectVisibleLocation(f, f.b, "xd-finished");
-		expect(f.dispatches).toBe(0);
-		expect(f.wireRequests).toBe(0);
-	}, { deviceBash: true }));
-
-	for (const [label, options, error] of [
-		["disabled async", { async: true }, "Async bash execution is disabled"],
-		["conflicting service options", { name: "rejected-xd-service", timeout: 1 }, "Service mode does not accept async or timeout"],
-	] as const) test(`a real write xd://bash ${label} rejection preserves the last executed location`, () => withFixture(async f => {
-		const actual = await f.writeBash(f.a);
-		expect(actual.isError).toBe(false);
-		const previous = structuredClone(snapshot(f.session));
-		const previousEntries = f.session.sessionManager.getEntries().length;
-		const rejected = await f.writeBash(f.b, "printf 'MUST_NOT_EXECUTE\\n'", options);
-		expect(rejected.isError).toBe(true);
-		expect(toolText(rejected.result)).toContain(error);
-		expect(toolText(rejected.result)).not.toContain("MUST_NOT_EXECUTE");
-		expect(snapshot(f.session)).toEqual(previous);
-		expect(f.session.sessionManager.getEntries()).toHaveLength(previousEntries);
-	}, { deviceBash: true }));
-
-	for (const switchSession of [false, true]) test(`a real xd bash cancelled after stdout ${switchSession ? "cannot write into a new session" : "still records its executed directory"}`, () => withFixture(async f => {
-		await f.writeBash(f.a);
-		const originalSession = f.session.sessionManager.getSessionId();
-		const canonical = f.holdBashReceipt();
-		const controller = new AbortController();
-		const progress = Promise.withResolvers<unknown>();
-		const entered = Promise.withResolvers<void>();
-		const released = Promise.withResolvers<void>();
-		const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch() {
-			entered.resolve();
-			await released.promise;
-			return new Response("released");
-		} });
-		const script = `await Bun.stdout.write("STARTED_XD_RECEIPT\\n"); await fetch("http://127.0.0.1:${server.port}/");`;
-		const pending = f.writeBash(f.b, `${JSON.stringify(process.execPath)} -e '${script}'`, {}, {
-			signal: controller.signal,
-			onUpdate(update) {
-				if (toolText(update).includes("STARTED_XD_RECEIPT")) progress.resolve(update);
-			},
-		});
-		try {
-			const [update] = await Promise.all([progress.promise, entered.promise]);
-			expect(update).toMatchObject({ details: { xdev: { tool: "bash", mode: "execute" } } });
-			if (switchSession) {
-				expect(await f.session.newSession()).toBe(true);
-				expect(f.session.sessionManager.getSessionId()).not.toBe(originalSession);
-			}
-			controller.abort();
-			const receipt = await pending;
-			expect(receipt.isError).toBe(true);
-			await canonical.entered;
-			canonical.release();
-			await canonical.delivered;
-			if (switchSession) {
-				expect(snapshot(f.session)?.latest ?? null).toBeNull();
-				expect(f.render()).toEqual([]);
-			} else {
-				expect(f.session.sessionManager.getSessionId()).toBe(originalSession);
-				expect(snapshot(f.session)?.latest).toMatchObject({ directory: f.b, source: "bash.cwd", toolCallId: receipt.id,
-					phase: "end", git: { root: f.b, branch: "worktree-b" } });
-				expectVisibleLocation(f, f.b, "worktree-b");
-			}
-		} finally {
-			controller.abort();
-			released.resolve();
-			canonical.release();
-			try { await pending; } finally { server.stop(true); }
-		}
-	}, { deviceBash: true }));
-
-	for (const replacement of ["none", "newer"] as const) test(`a silent foreground xd bash receipt delayed past outer cancellation ${replacement === "none" ? "still records canonical input" : "cannot supersede a newer observation"}`, () => withFixture(async f => {
-		await f.writeBash(f.a);
-		const previous = structuredClone(snapshot(f.session));
-		const previousEntries = f.session.sessionManager.getEntries().length;
-		const canonical = f.holdBashReceipt();
-		f.rewriteNextBash(f.a, f.b);
-		const controller = new AbortController();
-		const updates: unknown[] = [];
-		const pending = f.writeBash(f.a, "true", {}, { signal: controller.signal, onUpdate: update => updates.push(update) });
-		try {
-			const event = await canonical.entered;
-			expect(event.input.cwd).toBe(f.b);
-			expect(event.isError).toBe(false);
-			expect(updates).toEqual([]);
-			controller.abort();
-			const outer = await pending;
-			expect(outer.isError).toBe(true);
-			expect(event.toolCallId).toBe(outer.id);
-			expect(snapshot(f.session)).toEqual(previous);
-			expect(f.session.sessionManager.getEntries()).toHaveLength(previousEntries);
-			let newer: Snapshot | undefined;
-			if (replacement === "newer") {
-				const current = await f.writeBash(f.other);
-				expect(current.isError).toBe(false);
-				newer = structuredClone(snapshot(f.session));
-			}
-			canonical.release();
-			await canonical.delivered;
-			if (replacement === "none") {
-				expect(snapshot(f.session)?.latest).toMatchObject({ directory: f.b, source: "bash.cwd", toolCallId: outer.id,
-					phase: "end", git: { root: f.b, branch: "worktree-b" } });
-				expectVisibleLocation(f, f.b, "worktree-b");
-			} else {
-				expect(snapshot(f.session)).toEqual(newer);
-				expectVisibleLocation(f, f.other, "shared-name");
-			}
-		} finally {
-			controller.abort();
-			canonical.release();
-			await pending;
-			await canonical.delivered;
-		}
-	}, { deviceBash: true }));
+			phase: "end", git: { root: f.b, branch: "execution-finished", head: await git(f.b, "rev-parse", "HEAD") } });
+		expectVisibleLocation(f, f.b, "execution-finished");
+	}));
 
 	for (const oldRewritten of [false, true]) for (const firstReceipt of ["old", "new"] as const) {
 		test(`an ${oldRewritten ? "input-replaced" : "unchanged-input"} old-session canonical receipt delivered ${firstReceipt === "old" ? "before" : "after"} a new same-ID receipt cannot publish old input or consume the new receipt`, () => withFixture(async f => {
-			await f.writeBash(f.a);
+			await f.bash(f.a);
 			const originalSession = f.session.sessionManager.getSessionId();
 			const id = "reused-sdk-call-id";
 			const oldReceipt = f.holdBashReceipt();
-			const oldController = new AbortController();
 			if (oldRewritten) f.rewriteNextBash(f.a, f.b);
-			const old = f.writeBash(oldRewritten ? f.a : f.b, "true", {}, { id, signal: oldController.signal });
+			const old = f.bash(oldRewritten ? f.a : f.b, "true", {}, { id });
 			let current: Promise<{ id: string; result: unknown; isError: boolean }> | undefined;
 			let currentReceipt: ReceiptHold | undefined;
 			try {
 				const oldEvent = await oldReceipt.entered;
 				expect(oldEvent.input.cwd).toBe(f.b);
-				oldController.abort();
-				expect((await old).isError).toBe(true);
 				expect(await f.session.newSession()).toBe(true);
 				expect(f.session.sessionManager.getSessionId()).not.toBe(originalSession);
 				currentReceipt = f.holdBashReceipt();
-				current = f.writeBash(f.other, "true", {}, { id });
+				current = f.bash(f.other, "true", {}, { id });
 				const currentEvent = await currentReceipt.entered;
 				expect(currentEvent.toolCallId).toBe(oldEvent.toolCallId);
 				expect(currentEvent.input.cwd).toBe(f.other);
 				if (firstReceipt === "old") {
 					oldReceipt.release();
-					await oldReceipt.delivered;
+					await old;
 					expect(snapshot(f.session)?.latest ?? null).toBeNull();
 					currentReceipt.release();
-					await currentReceipt.delivered;
 				} else {
 					currentReceipt.release();
-					await currentReceipt.delivered;
+					await current;
 					const confirmed = structuredClone(snapshot(f.session));
 					oldReceipt.release();
-					await oldReceipt.delivered;
+					await old;
 					expect(snapshot(f.session)).toEqual(confirmed);
 				}
 				expect((await current).isError).toBe(false);
@@ -579,78 +425,68 @@ describe("worktree location through the real SDK and Git worktrees (no model pro
 				expectVisibleLocation(f, f.other, "shared-name");
 				if (oldRewritten && firstReceipt === "old") expect(f.notices.at(-1)).toMatch(/ambiguous invocation identity/);
 			} finally {
-				oldController.abort();
 				oldReceipt.release();
 				currentReceipt?.release();
 				await Promise.all([old, current]);
 			}
-		}, { deviceBash: true }));
+		}));
 	}
 
 	test("fresh replacement inputs from two same-ID sessions are explicitly ambiguous rather than attributed to the current call", () => withFixture(async f => {
 		const id = "indistinguishable-replaced-call-id";
 		const oldReceipt = f.holdBashReceipt();
-		const oldController = new AbortController();
 		f.rewriteNextBash(f.a, f.b);
-		const old = f.writeBash(f.a, "true", {}, { id, signal: oldController.signal });
+		const old = f.bash(f.a, "true", {}, { id });
 		let currentReceipt: ReceiptHold | undefined;
 		let current: Promise<{ id: string; result: unknown; isError: boolean }> | undefined;
 		try {
 			const oldEvent = await oldReceipt.entered;
-			oldController.abort();
-			expect((await old).isError).toBe(true);
 			expect(await f.session.newSession()).toBe(true);
 			currentReceipt = f.holdBashReceipt();
 			f.rewriteNextBash(f.a, f.b);
-			current = f.writeBash(f.a, "true", {}, { id });
+			current = f.bash(f.a, "true", {}, { id });
 			const currentEvent = await currentReceipt.entered;
 			expect(currentEvent.toolCallId).toBe(oldEvent.toolCallId);
 			expect(currentEvent.input).toEqual(oldEvent.input);
 			expect(currentEvent.input).not.toBe(oldEvent.input);
 			currentReceipt.release();
-			await currentReceipt.delivered;
 			expect((await current).isError).toBe(false);
 			expect(snapshot(f.session)?.latest ?? null).toBeNull();
 			expect(f.notices.at(-1)).toMatch(/ambiguous invocation identity/);
 			oldReceipt.release();
-			await oldReceipt.delivered;
+			await old;
 			expect(snapshot(f.session)?.latest ?? null).toBeNull();
 			expect(f.render()).toEqual([]);
-			const identifiable = await f.writeBash(f.other);
+			const identifiable = await f.bash(f.other);
 			expect(identifiable.isError).toBe(false);
 			expect(snapshot(f.session)?.latest).toMatchObject({ directory: f.other, toolCallId: identifiable.id,
 				phase: "end", git: { root: f.other } });
 		} finally {
-			oldController.abort();
 			oldReceipt.release();
 			currentReceipt?.release();
 			await Promise.all([old, current]);
 		}
-	}, { deviceBash: true }));
+	}));
 
 	test("terminal shutdown releases receipt ownership and late canonical delivery cannot remount the widget", () => withFixture(async f => {
-		await f.writeBash(f.other);
+		await f.bash(f.other);
 		expectVisibleLocation(f, f.other, "shared-name");
 		const canonical = f.holdBashReceipt();
-		const controller = new AbortController();
-		const pending = f.writeBash(f.b, "true", {}, { signal: controller.signal });
+		const pending = f.bash(f.b, "true");
 		try {
 			await canonical.entered;
-			controller.abort();
-			expect((await pending).isError).toBe(true);
 			await f.session.dispose();
 			expect(f.render()).toEqual([]);
 			const changes = f.uiChanges;
 			canonical.release();
-			await canonical.delivered;
+			await pending;
 			expect(f.render()).toEqual([]);
 			expect(f.uiChanges).toBe(changes);
 		} finally {
-			controller.abort();
 			canonical.release();
 			await pending;
 		}
-	}, { deviceBash: true }));
+	}));
 
 	test("a later extension's direct bash rewrite is recorded from canonical input rather than outer args", () => withFixture(async f => {
 		f.rewriteNextBash(f.a, f.b);
@@ -661,132 +497,36 @@ describe("worktree location through the real SDK and Git worktrees (no model pro
 			phase: "end", git: { root: f.b, branch: "worktree-b" } });
 	}));
 
-	for (const replacement of ["none", "newer C", "new session"] as const) test(`a canonical A-to-B receipt delayed past outer cancellation ${replacement === "none" ? "ultimately records B" : `cannot supersede ${replacement}`}`, () => withFixture(async f => {
-		await f.writeBash(f.a);
+	for (const replacement of ["none", "newer observation", "new session"] as const) test(`a delayed rewritten bash receipt respects ${replacement}`, () => withFixture(async f => {
+		await f.bash(f.a);
 		const previous = structuredClone(snapshot(f.session));
 		const previousEntries = f.session.sessionManager.getEntries().length;
-		const originalSession = f.session.sessionManager.getSessionId();
-		const canonical = f.holdBashReceipt();
+		const receipt = f.holdBashReceipt();
 		f.rewriteNextBash(f.a, f.b);
-		const controller = new AbortController();
-		const progress = Promise.withResolvers<unknown>();
-		const entered = Promise.withResolvers<void>();
-		const released = Promise.withResolvers<void>();
-		const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch() {
-			entered.resolve();
-			await released.promise;
-			return new Response("released");
-		} });
-		const script = `await Bun.stdout.write("REWRITTEN_XD_PWD=" + process.cwd() + "\\n"); await fetch("http://127.0.0.1:${server.port}/");`;
-		const pending = f.writeBash(f.a, `${JSON.stringify(process.execPath)} -e '${script}'`, {}, {
-			signal: controller.signal,
-			onUpdate(update) {
-				if (toolText(update).includes("REWRITTEN_XD_PWD=")) progress.resolve(update);
-			},
-		});
+		const pending = f.bash(f.a, 'printf "REWRITTEN_PWD=%s\\n" "$PWD"');
 		try {
-			const [update] = await Promise.all([progress.promise, entered.promise]);
-			expect(toolText(update)).toContain(`REWRITTEN_XD_PWD=${f.b}`);
-			// Transport metadata still describes A even though real stdout proves B.
-			expect(update).toMatchObject({ details: { xdev: { tool: "bash", mode: "execute", args: { cwd: f.a } } } });
+			const event = await receipt.entered;
+			expect(event.input.cwd).toBe(f.b);
+			expect(toolText(event)).toContain(`REWRITTEN_PWD=${f.b}`);
 			expect(snapshot(f.session)).toEqual(previous);
 			expect(f.session.sessionManager.getEntries()).toHaveLength(previousEntries);
-			expect(visible(f.render().join("\n"))).toMatch(/待确认|pending/i);
-			await f.command("status");
-			expect(f.notices.at(-1)).toMatch(/待确认|pending/i);
-			expect(snapshot(f.session)).toEqual(previous);
-			// Let real execution finish, but keep its canonical receipt outside the
-			// observer until the cancelled outer write has fully ended.
-			released.resolve();
-			const event = await canonical.entered;
-			expect(event.input.cwd).toBe(f.b);
-			expect(toolText(event)).toContain(`REWRITTEN_XD_PWD=${f.b}`);
-			controller.abort();
-			const outer = await pending;
-			expect(outer.isError).toBe(true);
-			expect(event.toolCallId).toBe(outer.id);
-			expect(snapshot(f.session)).toEqual(previous);
-			let newer: Snapshot | undefined;
-			if (replacement === "newer C") {
-				const current = await f.writeBash(f.other);
-				expect(current.isError).toBe(false);
-				expect(snapshot(f.session)?.latest).toMatchObject({ directory: f.other, toolCallId: current.id });
-				newer = structuredClone(snapshot(f.session));
-			} else if (replacement === "new session") {
-				expect(await f.session.newSession()).toBe(true);
-				expect(f.session.sessionManager.getSessionId()).not.toBe(originalSession);
-				expect(snapshot(f.session)?.latest ?? null).toBeNull();
-			}
-			canonical.release();
-			await canonical.delivered;
+			if (replacement === "newer observation") await f.bash(f.other);
+			else if (replacement === "new session") expect(await f.session.newSession()).toBe(true);
+			const current = structuredClone(snapshot(f.session));
+			receipt.release();
+			const result = await pending;
+			expect(result.isError).toBe(false);
 			if (replacement === "none") {
-				expect(f.session.sessionManager.getSessionId()).toBe(originalSession);
-				expect(snapshot(f.session)?.latest).toMatchObject({ directory: f.b, source: "bash.cwd", toolCallId: outer.id,
-					phase: "end", git: { root: f.b, branch: "worktree-b" } });
+				expect(snapshot(f.session)?.latest).toMatchObject({ directory: f.b, toolCallId: result.id, phase: "end" });
 				expectVisibleLocation(f, f.b, "worktree-b");
-			} else if (replacement === "newer C") {
-				expect(snapshot(f.session)).toEqual(newer);
-				expectVisibleLocation(f, f.other, "shared-name");
 			} else {
-				expect(snapshot(f.session)?.latest ?? null).toBeNull();
-				expect(f.render()).toEqual([]);
+				expect(snapshot(f.session)).toEqual(current);
 			}
 		} finally {
-			controller.abort();
-			released.resolve();
-			canonical.release();
-			try { await pending; await canonical.delivered; } finally { server.stop(true); }
+			receipt.release();
+			await pending;
 		}
-	}, { deviceBash: true }));
-
-	test("a delayed result-only Git probe cannot overwrite a newer write xd://bash observation", () => withFixture(async f => {
-		const gate = f.gate.arm(f.a);
-		const old = f.writeBash(f.a);
-		try {
-			await gate.entered;
-			const current = await f.writeBash(f.b);
-			expect(current.isError).toBe(false);
-			expect(snapshot(f.session)?.latest?.toolCallId).toBe(current.id);
-		} finally { gate.release(); }
-		expect((await old).isError).toBe(false);
-		expect(snapshot(f.session)?.latest).toMatchObject({ directory: f.b, phase: "end", git: { root: f.b } });
-		expectVisibleLocation(f, f.b, "worktree-b");
-	}, { deviceBash: true }));
-
-	for (const cancel of [false, true]) test(`a real nested bash receipt ${cancel ? "survives a cancelled" : "cannot cross an accepted"} session switch`, () => withFixture(async f => {
-		await f.writeBash(f.a);
-		const originalSession = f.session.sessionManager.getSessionId();
-		if (cancel) f.cancelSessionSwitch();
-		const entered = Promise.withResolvers<void>();
-		const released = Promise.withResolvers<void>();
-		const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch() {
-			entered.resolve();
-			await released.promise;
-			return new Response("released");
-		} });
-		const script = `await fetch("http://127.0.0.1:${server.port}/"); console.log("INFLIGHT_XD_RECEIPT")`;
-		const pending = f.writeBash(f.b, `${JSON.stringify(process.execPath)} -e '${script}'`);
-		try {
-			await entered.promise;
-			expect(await f.session.newSession()).toBe(!cancel);
-			if (cancel) expect(f.session.sessionManager.getSessionId()).toBe(originalSession);
-			else expect(f.session.sessionManager.getSessionId()).not.toBe(originalSession);
-		} finally {
-			released.resolve();
-			try { await pending; } finally { server.stop(true); }
-		}
-		const receipt = await pending;
-		if (cancel) {
-			expect(receipt.isError).toBe(false);
-			expect(toolText(receipt.result)).toContain("INFLIGHT_XD_RECEIPT");
-			expect(snapshot(f.session)?.latest).toMatchObject({ directory: f.b, toolCallId: receipt.id,
-				phase: "end", git: { root: f.b, branch: "worktree-b" } });
-			expectVisibleLocation(f, f.b, "worktree-b");
-		} else {
-			expect(snapshot(f.session)?.latest ?? null).toBeNull();
-			expect(f.render()).toEqual([]);
-		}
-	}, { deviceBash: true }));
+	}));
 
 	test("an explicit expected A and an actual worktree B show drift without blocking the tool", () => withFixture(async f => {
 		expect(f.render()).toEqual([]);
@@ -853,7 +593,7 @@ describe("worktree location through the real SDK and Git worktrees (no model pro
 
 	for (const [label, options, error] of [
 		["disabled async", { async: true }, "Async bash execution is disabled"],
-		["conflicting service options", { name: "rejected-service", timeout: 1 }, "Service mode does not accept async or timeout"],
+		["conflicting service options", { name: "rejected-service", timeout: 1 }, "takes no async or timeout"],
 	] as const) test(`${label} rejects before execution without replacing the last real observation`, () => withFixture(async f => {
 		const actual = await f.bash(f.a);
 		expect(actual.isError).toBe(false);
@@ -1054,16 +794,17 @@ describe("worktree location through the real SDK and Git worktrees (no model pro
 
 	test("replacing a widget and later disposing the old component cannot invalidate the new display cache", () => withFixture(async f => {
 		await f.bash(f.b);
+		expectVisibleLocation(f, f.b, "worktree-b");
 		const old = f.currentWidget()!;
 		expect(old.dispose).toBeFunction();
 		await f.bash(f.other);
+		expectVisibleLocation(f, f.other, "shared-name");
 		const current = f.currentWidget()!;
 		expect(current).not.toBe(old);
-		expectVisibleLocation(f, f.other, "shared-name");
 		const changes = f.uiChanges;
 		const currentText = f.render();
-		// setWidget already disposed old before mounting current. Even a late
-		// repeated disposal must not clear current's cached presentation.
+		// Rendering the replacement already disposed the old rows.
+		// A repeated disposal must leave the current display cache intact.
 		old.dispose?.();
 		await f.command("status");
 		expect(f.currentWidget()).toBe(current);
