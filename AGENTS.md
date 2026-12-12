@@ -5,9 +5,10 @@ Applies to this skill repository, not consuming projects
 ## Skill Maintenance
 
 - Keep `SKILL.md` sufficient for common decisions; use `references/` for on-demand detail, not to meet file-size targets
-- Revise or merge before adding rules; link shared criteria without triggering full workflows
+- Diagnose skill failures before editing: separate discovery, reading, interpretation, execution noncompliance, and missing structure or tooling; solve enforceable issues in code, types, or checks rather than prose
+- Revise, merge, or delete before adding rules: every new clause must change a concrete decision, and edits should prune superseded or non-decisive text; link shared criteria without triggering full workflows
 - Keep project-specific commands, paths, and environment requirements in their owning repositories
-- Treat model exercises as interpretation checks, not proof of skill discovery or execution
+- Treat model exercises as interpretation checks, not proof of skill discovery or execution; validate substantive edits on real tasks with negative controls that test for over-triggering
 
 ## Commits
 
