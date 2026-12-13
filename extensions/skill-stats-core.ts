@@ -42,8 +42,21 @@ export class StatsStore {
 		} finally { closeSync(fd); }
 		const db = new Database(path, { readwrite: true, create: false });
 		try {
-			db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
+			db.exec("PRAGMA busy_timeout = 0;");
+			// Concurrent first opens can fail the WAL lock upgrade without invoking busy_timeout.
+			const deadline = performance.now() + 5000;
+			for (;;) {
+				try { db.exec("PRAGMA journal_mode = WAL"); break; }
+				catch (error) {
+					const remaining = deadline - performance.now();
+					if (remaining <= 0 || !(error instanceof Error && "code" in error &&
+						(error.code === "SQLITE_BUSY" || error.code === "SQLITE_BUSY_RECOVERY"))) throw error;
+					Bun.sleepSync(Math.min(10, remaining));
+				}
+			}
 			db.exec(`
+				PRAGMA busy_timeout = 5000;
+				PRAGMA synchronous = FULL;
 				CREATE TABLE IF NOT EXISTS events (
 					id TEXT PRIMARY KEY NOT NULL,
 					kind TEXT NOT NULL CHECK (kind IN ('read', 'availability', 'feedback', 'analysis')),
@@ -55,7 +68,6 @@ export class StatsStore {
 					data TEXT NOT NULL
 				);
 				CREATE INDEX IF NOT EXISTS events_cwd_at ON events (cwd, at, id);
-				CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
 			`);
 			// SQLite inherits database permissions for newly created WAL/SHM files;
 			// also tighten sidecars left by an older, less-private writer.
@@ -78,15 +90,6 @@ export class StatsStore {
 	}
 
 	events(cwd?: string): StatsEvent[] { return readEvents(this.db, cwd); }
-
-	getSetting(key: string): string | undefined {
-		return this.db.query<{ value: string }, [string]>("SELECT value FROM settings WHERE key = ?").get(key)?.value;
-	}
-
-	setSetting(key: string, value: string): void {
-		this.db.query("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value")
-			.run(key, value);
-	}
 }
 
 /** Query the live WAL through SQLite; never create a missing source or copy DB files. */

@@ -1,43 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { buildInsightBatch, identifySkillRead, parseInsightCandidates } from "../extensions/skill-insights";
+import { identifySkillRead } from "../extensions/skill-insights";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
-describe("insights evidence and coverage", () => {
-	test("rejects feedback without evidence or with citations outside the fixed snapshot", () => {
-		const candidate = { skill: "gskd-orient", text: "Started implementation before discussing the requested plan", category: "execution", polarity: "correction", evidence: ["entry#0"] };
-		expect(parseInsightCandidates(JSON.stringify({ candidates: [candidate] }), new Set(["entry#0"]))[0]).toEqual(candidate);
-		expect(() => parseInsightCandidates(JSON.stringify({ candidates: [{ ...candidate, evidence: [] }] }), new Set(["entry#0"])) ).toThrow();
-		expect(() => parseInsightCandidates(JSON.stringify({ candidates: [candidate] }), new Set(["other#0"])) ).toThrow();
-		expect(parseInsightCandidates('{"candidates":[]}', new Set())).toEqual([]);
-	});
-
-	test("large tool output is fully covered across bounded batches, never clipped and marked complete", () => {
-		const message = { role: "toolResult", content: [{ type: "text", text: "证据🙂".repeat(32_000) }] };
-		const covered = new Set<string>();
-		const parts = new Map<number, string>();
-		let batches = 0;
-		for (;;) {
-			const batch = buildInsightBatch([{ id: "large", message }], covered);
-			if (!batch.entryIds.length) break;
-			expect(batch.bytes).toBeLessThanOrEqual(96_000);
-			for (const fragment of batch.selected) parts.set(fragment.part, fragment.text);
-			for (const id of batch.entryIds) covered.add(id);
-			if (++batches > 100) throw new Error("Coverage failed to advance");
-		}
-		expect([...parts].sort(([a], [b]) => a - b).map(([, text]) => text).join("")).toBe(JSON.stringify(message));
-		expect(buildInsightBatch([{ id: "large", message }], covered).pending).toBe(0);
-	});
-
-	test("a new branch reuses common-prefix evidence but still analyzes its distinct messages", () => {
-		const common = { id: "common", message: { role: "user", content: "shared context" } };
-		const covered = new Set(buildInsightBatch([common, { id: "old", message: "old branch" }], new Set()).entryIds);
-		const batch = buildInsightBatch([common, { id: "new", message: "new branch" }], covered);
-		expect(batch.entryIds).toEqual(["new#0"]);
-		expect(batch.selected.map(fragment => fragment.messageId)).toEqual(["common", "new"]);
-	});
-
+describe("skill read ownership", () => {
 	test("raw and reference reads retain one owner even without slash commands or matching directory names", async () => {
 		const root = await mkdtemp(join(tmpdir(), "gskd-insights-provenance-"));
 		try {

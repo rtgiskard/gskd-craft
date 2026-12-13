@@ -145,25 +145,6 @@ describe("durable skill statistics", () => {
 		}
 	});
 
-	test("persists settings independently from events and shares updates across connections", async () => {
-		const f = await fixture();
-		const first = new StatsStore(f.path);
-		try {
-			expect(first.getSetting("analysis.enabled")).toBeUndefined();
-			first.setSetting("analysis.enabled", "false");
-			first.setSetting("warning.shown", "true");
-			expect(first.events()).toEqual([]);
-		} finally { first.close(); }
-		const second = f.open();
-		const third = f.open();
-		expect(second.getSetting("analysis.enabled")).toBe("false");
-		expect(second.getSetting("warning.shown")).toBe("true");
-		third.setSetting("analysis.enabled", "true");
-		expect(second.getSetting("analysis.enabled")).toBe("true");
-		second.setSetting("empty", "");
-		expect(third.getSetting("empty")).toBe("");
-	});
-
 	test("preserves existing profile permissions while tightening database and WAL files", async () => {
 		const f = await fixture();
 		const directory = join(f.root, "agent");
@@ -233,14 +214,12 @@ describe("read-only statistics snapshots", () => {
 				candidates: [candidate], usage: { input: 20 },
 			} }), event("other", { cwd: "/other" })];
 		for (const item of records) store.record(item);
-		store.setSetting("analysis.enabled", "false");
 		const before = await readFile(f.path);
 		expect(statisticsSnapshot(f.path)).toEqual({ version: 1, events: store.events() });
 		expect(statisticsSnapshot(f.path, "/project")).toEqual({ version: 1, events: store.events("/project") });
 		expect(statisticsSnapshot(f.path, "/other").events).toEqual([records[3]]);
 		expect(statisticsSnapshot(f.path, "/absent")).toEqual({ version: 1, events: [] });
 		expect(await readFile(f.path)).toEqual(before);
-		expect(store.getSetting("analysis.enabled")).toBe("false");
 	});
 });
 

@@ -17,16 +17,12 @@ import { StatsStore } from ${JSON.stringify(pathToFileURL(resolve(import.meta.di
 const root = process.env.REVIEW_PROJECT;
 const agentDir = process.env.PI_CODING_AGENT_DIR;
 const store = new StatsStore(agentDir + "/gskd-skill-insights.sqlite");
-store.setSetting("analysis.enabled", "false");
 const manager = SessionManager.inMemory(root);
 const { session } = await createAgentSession({ cwd: root, agentDir, sessionManager: manager, settings: Settings.isolated({ "memory.backend": "off", "memories.enabled": false, "telemetry.otlpExportEnabled": false }), agentRegistry: new AgentRegistry(), bindProcessState: false, hasUI: false, cacheWarming: false, autoTitle: false, enableMCP: false, enableLsp: false, enableIrc: false, skipPythonPreflight: true, toolNames: [], skills: [], rules: [], contextFiles: [], promptTemplates: [], slashCommands: [], preloadedCustomToolPaths: [], disableExtensionDiscovery: true, extensions: [insights] });
-const notices = []; const noticeTypes = []; const errors = [];
+const notices = []; const errors = [];
 try {
  assert(session.extensionRunner);
- await initializeExtensions(session, { mode: "rpc", uiContext: { ...session.extensionRunner.getUIContext(), notify: (text, type) => { notices.push(text); noticeTypes.push(type); } }, reportRuntimeError: error => errors.push(error), reportSendError: (_action, error) => errors.push(error) });
- assert.deepEqual(noticeTypes, ["info"]);
- assert.equal(store.getSetting("analysis.enabled"), "false");
- assert.equal(store.getSetting("analysis.notice"), "1");
+ await initializeExtensions(session, { mode: "rpc", uiContext: { ...session.extensionRunner.getUIContext(), notify: text => notices.push(text) }, reportRuntimeError: error => errors.push(error), reportSendError: (_action, error) => errors.push(error) });
  const base = { cwd: root, session: manager.getSessionId(), agent: "main:main", branch: null };
  const candidate = { skill: "review", text: "Discuss before implementing", category: "execution", polarity: "correction", evidence: ["entry#0"] };
  store.record({ ...base, id: "analysis-example", kind: "analysis", at: 1000, data: { status: "completed", candidates: [candidate, { ...candidate, text: "Keep unrelated settings unchanged" }] } });

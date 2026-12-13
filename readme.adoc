@@ -19,7 +19,7 @@ omp plugin link .
 
 当前扩展以 omp 19.2.1 为兼容基线，使用 19.2 系列的宿主 TUI API。旧版 omp 请搭配仓库的对应旧版本。
 
-NOTE: `skill-insights` 的自动空闲分析默认开启，会将对话片段发送给当前模型，可能产生费用。不需要时，在 omp 输入框执行 `/gskd-insights analysis off`；开关按 profile 保存，仍会在本地记录 skill 的读取情况。详见 link:docs/omp-extensions.adoc#insights[Skill 使用洞察]。
+NOTE: `/gskd-insights` 查询本地统计。需要分析时，可直接要求“用 gskd-skill-review 检查最近一周的技能误触发”。
 
 === 其他 agent
 
@@ -39,6 +39,7 @@ NOTE: `skill-insights` 的自动空闲分析默认开启，会将对话片段发
 |link:skills/gskd-communication/SKILL.md[gskd-communication] |代拟、整理或润色发给他人的消息，保留原意与承诺边界
 |link:skills/gskd-delivery-review/SKILL.md[gskd-delivery-review] |对照已接受要求，核对实现、证据和交付边界
 |link:skills/gskd-recap/SKILL.md[gskd-recap] |梳理分析、决定、进展与续接位置，不自动执行历史任务
+|link:skills/gskd-skill-review/SKILL.md[gskd-skill-review] |按需核对技能使用、用户反馈与实际交付，归纳改进建议
 |===
 
 技能能否落实，取决于 agent 提供的工具、权限与运行环境。已读且仍适用的内容可以复用；发现、读取或注入技能不等于落实要求，应以实际行动和证据判断。
@@ -53,7 +54,7 @@ NOTE: `skill-insights` 的自动空闲分析默认开启，会将对话片段发
 |link:docs/omp-extensions.adoc#recovery[task-recovery] |暂时性上游通信故障后的自动续接，默认开启
 |link:docs/omp-extensions.adoc#worktree[worktree-location] |显示最近 bash 声明的执行位置，可显式绑定任务工作树；不切换目录或分支
 |link:docs/omp-extensions.adoc#display[display-preset] |按需启用轻量 TUI 显示预设，不持久修改设置
-|link:docs/omp-extensions.adoc#insights[skill-insights] |分别保存 skill 读取记录、用户反馈与模型分析出的待确认反馈；使用建议由用户显式请求，不自动修改技能
+|link:docs/omp-extensions.adoc#insights[skill-insights] |本地统计 skill 读取情况，记录和查询人工反馈
 |link:docs/omp-extensions.adoc#export[session-export] |导出本地会话与洞察统计快照，不发送网络请求；需要 `tar` 和 `zstd`
 |===
 
