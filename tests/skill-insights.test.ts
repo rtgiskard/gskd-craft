@@ -21,6 +21,15 @@ describe("skill read ownership", () => {
 			expect(await identifySkillRead("skill://plugin/review", details(source, "skill://plugin/review"), [
 				{ name: "skill:plugin", path: join(root, "other", "SKILL.md") }, { name: "skill:plugin/review", path: source },
 			])).toMatchObject({ skill: "plugin/review", source, section: "entry" });
+			const stale = [{ name: "skill:review", path: join(root, "old", "SKILL.md") }];
+			expect(await identifySkillRead("skill://review", details(source, "skill://review"), stale))
+				.toMatchObject({ skill: "review", source, section: "entry" });
+			const uri = "skill://review/references/examples.md";
+			expect(await identifySkillRead(uri, details(file, uri), stale))
+				.toMatchObject({ skill: "review", source, section: "reference" });
+			expect(await identifySkillRead(uri, details(join(root, "unrelated.md"), uri), stale)).toBeUndefined();
+			await writeFile(join(directory, "references", "SKILL.md"), "# Nested");
+			expect(await identifySkillRead(uri, details(file, uri), stale)).toBeUndefined();
 			expect(await identifySkillRead("fake.txt", { resolvedPath: join(root, "fake.txt"), meta: { source: { type: "path", value: join(root, "fake.txt") } } }, [])).toBeUndefined();
 			expect(await identifySkillRead("skill://review/references", { ...details(join(directory, "references"), "skill://review/references"), isDirectory: true }, [])).toBeUndefined();
 		} finally { await rm(root, { recursive: true, force: true }); }

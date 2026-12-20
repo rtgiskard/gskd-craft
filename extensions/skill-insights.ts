@@ -3,14 +3,12 @@ import { dirname, join, relative, isAbsolute, sep } from "node:path";
 import { stat } from "node:fs/promises";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { StatsStore, summarize, type StatsEvent } from "./skill-stats-core";
+import { StatsStore, type StatsEvent } from "./skill-stats-core";
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const clean = (text: string) => text.replace(/[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, " ");
-const help = "/gskd-insights [--all] [skill] [--since YYYY-MM-DD]\n/gskd-insights feedback [+|-] [--skill NAME] <text>\n/gskd-insights feedback list [skill]\n/gskd-insights feedback confirm|reject <analysis-id>:<index>";
-
-interface Candidate { skill: string; text: string; evidence: string[] }
+const help = "/gskd-insights [--all] [skill] [--since YYYY-MM-DD]\n/gskd-insights feedback [+|-] [--skill NAME] <text>\n/gskd-insights feedback list [skill]";
 
 /** Use host provenance, never a marker that ordinary file contents can imitate. */
 export async function identifySkillRead(input: string, details: unknown, commands: { name: string; path?: string }[]) {
@@ -20,46 +18,62 @@ export async function identifySkillRead(input: string, details: unknown, command
 	if (!target || !isAbsolute(target)) return undefined;
 	const internal = meta?.type === "internal" && typeof meta.value === "string" && meta.value.startsWith("skill://") ? meta.value : undefined;
 	const uri = internal ? InternalUrlRouter.instance().split(internal).path : undefined;
-	let command: (typeof commands)[number] | undefined;
-	let specificity = -1;
-	for (const candidate of commands) {
-		if (!candidate.path) continue;
-		if (uri) {
-			const name = candidate.name.replace(/^skill:/, "");
-			if ((uri === `skill://${name}` || uri.startsWith(`skill://${name}/`)) && name.length > specificity) {
-				command = candidate; specificity = name.length;
-			}
-		} else {
-			if (candidate.path === target) { command = candidate; break; }
-			const directory = dirname(candidate.path);
+	function identity(skill: string, source: string) {
+		return { skill, source, file: input, section: target === source ? "entry" : "reference" };
+	}
+	if (!uri) {
+		let owner: { skill: string; source: string; depth: number } | undefined;
+		for (const { name, path } of commands) {
+			if (!path) continue;
+			if (path === target) return identity(name.replace(/^skill:/, ""), path);
+			const directory = dirname(path);
+			if (owner && owner.depth >= directory.length) continue;
 			const part = relative(directory, target);
-			if (!isAbsolute(part) && part !== ".." && !part.startsWith(`..${sep}`) && directory.length > specificity) {
-				command = candidate; specificity = directory.length;
+			if (!isAbsolute(part) && part !== ".." && !part.startsWith(`..${sep}`)) {
+				owner = { skill: name.replace(/^skill:/, ""), source: path, depth: directory.length };
 			}
 		}
+		return owner && identity(owner.skill, owner.source);
 	}
-	if (command?.path) return { skill: command.name.replace(/^skill:/, ""), source: command.path, file: input, section: target === command.path ? "entry" : "reference" };
-	if (!uri) return undefined;
+
+	// The host can rediscover a moved installation during the read itself. A cached
+	// name alone cannot override the path returned by the tool.
 	const parts = uri.slice(8).split("/").filter(Boolean).map(part => decodeURIComponent(part));
-	const candidates: { skill: string; source: string; file: string; section: string }[] = [];
-	for (let count = 1; count <= Math.min(parts.length, 2); count++) {
+	const maxNameParts = Math.min(parts.length, 2); // name or plugin/name
+	for (let count = maxNameParts; count > 0; count--) {
+		const skill = parts.slice(0, count).join("/");
+		const source = commands.find(command => command.name === `skill:${skill}` || command.name === skill)?.path;
+		if (!source) continue;
+		const expected = parts.length === count ? source : join(dirname(source), ...parts.slice(count));
+		if (expected === target) return identity(skill, source);
+		break;
+	}
+	let candidate;
+	for (let count = 1; count <= maxNameParts; count++) {
 		const tail = parts.slice(count).join(sep) || "SKILL.md";
 		if (!target.endsWith(`${sep}${tail}`)) continue;
 		const source = join(target.slice(0, -tail.length), "SKILL.md");
 		try {
-			if ((await stat(source)).isFile()) candidates.push({ skill: parts.slice(0, count).join("/"), source, file: input, section: target === source ? "entry" : "reference" });
+			if (!(await stat(source)).isFile()) continue;
 		} catch (error) {
 			if (!object(error) || !["ENOENT", "ENOTDIR"].includes(String(error.code))) throw error;
+			continue;
 		}
+		if (candidate) return undefined; // Both interpretations have a real entry file.
+		candidate = identity(parts.slice(0, count).join("/"), source);
 	}
-	// Multiple possible owners are not enough evidence to assign responsibility.
-	return candidates.length === 1 ? candidates[0] : undefined;
+	return candidate;
 }
 
 export default function skillInsights(pi: ExtensionAPI): void {
 	let store: StatsStore | undefined;
 	const reads = new Map<string, { row: StatsEvent; commands: { name: string; path?: string }[]; sessionFile: string | null }>();
 	let stopped = false;
+	// Registrations can change between reads in the same turn. Keep each snapshot
+	// only until the matching result arrives.
+	function skillCommands() {
+		return pi.getCommands().filter(command => command.source === "skill");
+	}
 	const db = () => store ??= new StatsStore(join(getAgentDir(), "gskd-skill-insights.sqlite"));
 	const event = (ctx: ExtensionContext, kind: StatsEvent["kind"], data: Record<string, unknown>, id = randomUUID()): StatsEvent => ({
 		id, kind, at: Date.now(), cwd: ctx.cwd, session: ctx.sessionManager.getSessionId(), agent: `${ctx.agent.kind}:${ctx.agent.id}`,
@@ -72,8 +86,7 @@ export default function skillInsights(pi: ExtensionAPI): void {
 	function restore(ctx: ExtensionContext) {
 		stopped = false;
 		reads.clear();
-		if (ctx.agent.kind !== "main") return;
-		const skills = pi.getCommands().filter(command => command.source === "skill").map(command => ({ skill: command.name.replace(/^skill:/, ""), source: command.path ?? "unknown" }));
+		const skills = skillCommands().map(command => ({ skill: command.name.replace(/^skill:/, ""), source: command.path ?? "unknown" }));
 		const model = ctx.models.current();
 		save(ctx, event(ctx, "availability", { skills, basis: "registered-skill-commands", promptVisible: "unknown", model: model ? `${model.provider}/${model.id}` : null }));
 	}
@@ -89,7 +102,7 @@ export default function skillInsights(pi: ExtensionAPI): void {
 		if (stopped || call.toolName !== "read") return;
 		const key = `${ctx.agent.kind}:${ctx.agent.id}:${call.toolCallId}`;
 		if (!reads.has(key)) reads.set(key, { row: event(ctx, "read", {}, `read:${ctx.sessionManager.getSessionId()}:${key}`),
-			commands: pi.getCommands().filter(command => command.source === "skill"), sessionFile: ctx.sessionManager.getSessionFile() ?? null });
+			commands: skillCommands(), sessionFile: ctx.sessionManager.getSessionFile() ?? null });
 	});
 	pi.on("tool_result", async (result, ctx) => {
 		const key = `${ctx.agent.kind}:${ctx.agent.id}:${result.toolCallId}`;
@@ -111,28 +124,16 @@ export default function skillInsights(pi: ExtensionAPI): void {
 				if (words[0] === "help" || words[0] === "--help") { ctx.ui.notify(help, "info"); return; }
 				if (words[0] === "feedback") {
 					if (words[1] === "list") {
-						const rows = db().events(ctx.cwd);
-						const lines = rows.flatMap(row => {
-							if (row.kind === "feedback") return !words[2] || row.data.skill === words[2] ? [`${row.id} [${row.data.origin}; ${row.data.decision ?? "confirmed"}] ${row.data.skill}: ${row.data.text}`] : [];
-							if (row.kind !== "analysis" || row.data.status !== "completed" || !Array.isArray(row.data.candidates)) return [];
-							return (row.data.candidates as Candidate[]).flatMap((candidate, index) => !words[2] || candidate.skill === words[2] ? [`${row.id}:${index} [model candidate] ${candidate.skill}: ${candidate.text} | ${candidate.evidence.join(", ")}`] : []);
-						});
-						ctx.ui.notify(clean(lines.join("\n")) || "No feedback records.", "info"); return;
-					}
-					if (words[1] === "confirm" || words[1] === "reject") {
-						const match = words[2]?.match(/^(.+):(\d+)$/);
-						if (!match || words.length !== 3) throw new Error(help);
-						const analysis = db().events(ctx.cwd).find(row => row.id === match[1] && row.kind === "analysis" && row.data.status === "completed");
-						const index = Number(match[2]);
-						const candidate = (analysis?.data.candidates as Candidate[] | undefined)?.[index];
-						if (!candidate) throw new Error("Candidate not found in this project");
-						if (save(ctx, event(ctx, "feedback", { ...candidate, origin: "model", confirmed: words[1] === "confirm", decision: words[1], candidateId: `${analysis!.id}:${index}`, evidenceSession: analysis!.session }))) ctx.ui.notify(`Candidate ${words[1]}ed.`, "info");
+						const rows = db().observations(ctx.cwd, 0, words[2], true);
+						const lines = rows.map(({ data }) => `[${data.polarity ?? "unknown"}] ${data.skill}: ${data.text}`);
+						ctx.ui.notify(clean(lines.join("\n")) || "No feedback records.", "info");
 						return;
 					}
+					// Never turn a retired decision command into an explicit user comment.
+					if (/^(confirm|reject)$/.test(words[1] ?? "") && /^.+:\d+$/.test(words[2] ?? "")) throw new Error(help);
 					const polarity = words[1] === "+" ? "positive" : words[1] === "-" ? "problem" : "unknown";
 					const branchIds = new Set(ctx.sessionManager.getBranch().map(entry => entry.id));
-					const nearby = db().events(ctx.cwd).filter(row => row.session === ctx.sessionManager.getSessionId() && row.kind === "read" && (row.branch === null || branchIds.has(row.branch)))
-						.slice(-5).map(row => ({ id: row.id, skill: row.data.skill, source: row.data.source, version: row.data.version }));
+					const nearby = db().nearbyReads(ctx.cwd, ctx.sessionManager.getSessionId(), branchIds);
 					let offset = polarity === "unknown" ? 1 : 2;
 					const explicit = words[offset] === "--skill";
 					const named = explicit ? words[offset + 1] : undefined;
@@ -146,7 +147,13 @@ export default function skillInsights(pi: ExtensionAPI): void {
 					const suggestion = suggestions.size === 1 ? [...suggestions.values()][0] : undefined;
 					const skill = named ?? (suggestion ? String(suggestion.skill) : "unknown");
 					const source = suggestion?.skill === skill && typeof suggestion.source === "string" ? suggestion.source : undefined;
-					if (save(ctx, event(ctx, "feedback", { skill, ...(source ? { source, sourceBasis: "nearby-read" } : {}), text, origin: "explicit", confirmed: true, attribution: explicit ? "user" : "suggested", polarity, category: "unknown", nearby, sessionFile: ctx.sessionManager.getSessionFile() ?? null }))) ctx.ui.notify("Feedback saved locally.", "info");
+					const feedback = event(ctx, "feedback", {
+						skill, text, origin: "explicit", polarity, nearby,
+						attribution: explicit ? "user" : "suggested",
+						...(source ? { source, sourceBasis: "nearby-read" } : {}),
+						sessionFile: ctx.sessionManager.getSessionFile() ?? null,
+					});
+					if (save(ctx, feedback)) ctx.ui.notify("Feedback saved locally.", "info");
 					return;
 				}
 				let all = false; let since = 0; let skill: string | undefined;
@@ -157,9 +164,7 @@ export default function skillInsights(pi: ExtensionAPI): void {
 					else if (word.startsWith("--") || skill) throw new Error(help);
 					else skill = word;
 				}
-				let rows = db().events(all ? undefined : ctx.cwd).filter(row => row.at >= since);
-				if (skill) rows = rows.filter(row => row.data.skill === skill || row.kind === "analysis").map(row => row.kind === "analysis" && Array.isArray(row.data.candidates) ? { ...row, data: { ...row.data, candidates: row.data.candidates.map(candidate => object(candidate) && candidate.skill === skill ? candidate : null) } } : row);
-				ctx.ui.notify(clean(summarize(rows)), "info");
+				ctx.ui.notify(clean(db().summary(all ? undefined : ctx.cwd, since, skill)), "info");
 			} catch (error) { ctx.ui.notify(clean(String(error)), "error"); }
 		},
 	});

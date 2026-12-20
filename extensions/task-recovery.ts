@@ -12,9 +12,10 @@ const MAX_TIMER_MS = 2_147_483_647;
 type AgentMessage = AgentEndEvent["messages"][number];
 interface Recovery {
 	generation: number;
-	sessionId: string;
 	startedAt: number;
-	failureKey: string;
+	attempts: number;
+	probes: number;
+	unsubscribeInput?: () => void;
 	running: boolean;
 	submittedAttempt?: number;
 	settleSignal?: AbortSignal;
@@ -55,18 +56,15 @@ function unpairedCalls(messages: AgentMessage[]): string[] {
 }
 
 export default function taskRecovery(pi: ExtensionAPI): void {
-	// Extension factories are session-bound, including subagents: no module-global lock.
-	let enabled: boolean | undefined;
+	// The host can reuse one extension instance across conversations.
+	let boundSessionId: string | undefined;
+	let enabled = false;
 	let generation = 0;
-	let attempts = 0;
-	let probes = 0;
 	let recovery: Recovery | undefined;
 	let schedule: Schedule | undefined;
 	let diagnostic = "idle";
-	let unsubscribeInput: (() => void) | undefined;
-	let terminalFailureKey: string | undefined;
+	let lastAssistantKey: string | undefined;
 	let inheritedAssistantEntryId: string | undefined;
-	let statisticsSessionId: string | undefined;
 	let statistics = { completed: 0, elapsedMs: 0, lastCompletedAt: 0, pending: 0, pendingElapsedMs: 0 };
 
 	function reportPending(ctx: ExtensionContext): void {
@@ -77,17 +75,13 @@ export default function taskRecovery(pi: ExtensionAPI): void {
 	}
 
 	function active(ctx: ExtensionContext): boolean {
-		return ctx.agent.kind === "main" && (enabled ?? true);
+		return enabled && ctx.agent.kind === "main" && boundSessionId === ctx.sessionManager.getSessionId();
 	}
 
-	function render(ctx: ExtensionContext): void {
-		if (ctx.agent.kind !== "main" || ctx.mode !== "tui" || !ctx.hasUI) return;
-		if (!active(ctx) || schedule?.phase !== "cooldown") {
-			ctx.ui.setWidget(STATUS_KEY, undefined);
-			return;
-		}
-		const seconds = Math.max(0, Math.ceil((schedule.deadline - Date.now()) / 1000));
-		const detail = ` · retry #${attempts} after ${seconds}s · Esc to cancel`;
+	function showCooldown(ctx: ExtensionContext, deadline: number, attempt: number): void {
+		if (ctx.mode !== "tui" || !ctx.hasUI) return;
+		const seconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+		const detail = ` · retry #${attempt} after ${seconds}s · Esc to cancel`;
 		ctx.ui.setWidget(STATUS_KEY, (_tui, theme) => ({
 			render(width) {
 				if (width <= 0) return [];
@@ -96,30 +90,30 @@ export default function taskRecovery(pi: ExtensionAPI): void {
 		}), { placement: "aboveEditor" });
 	}
 
+	function endCooldown(ctx: ExtensionContext, plan: Schedule): void {
+		if (plan.timer !== undefined) ctx.clearTimer(plan.timer);
+		plan.detachAbort?.();
+		plan.detachAbort = undefined;
+		if (ctx.mode === "tui" && ctx.hasUI) ctx.ui.setWidget(STATUS_KEY, undefined);
+	}
+
 	function releaseSchedule(ctx: ExtensionContext): void {
-		if (!schedule) return;
-		if (schedule.timer !== undefined) ctx.clearTimer(schedule.timer);
-		schedule.detachAbort?.();
+		if (schedule?.phase === "cooldown") endCooldown(ctx, schedule);
 		schedule = undefined;
 	}
 
 	function invalidate(ctx: ExtensionContext, reason: string): void {
-		generation++;
-		// A detached agent_end for this same failure cannot resurrect cancelled work.
-		terminalFailureKey = recovery?.failureKey ?? terminalFailureKey;
 		releaseSchedule(ctx);
+		recovery?.unsubscribeInput?.();
 		recovery = undefined;
-		attempts = 0;
-		probes = 0;
 		diagnostic = reason;
-		render(ctx);
 	}
 
 	function pause(ctx: ExtensionContext, reason: string): void {
+		if (!recovery) return;
 		// Host work replaces our scheduling, not the recovery episode it continues.
 		releaseSchedule(ctx);
 		diagnostic = reason;
-		render(ctx);
 	}
 
 	function notify(ctx: ExtensionContext, message: string, type: "info" | "warning" = "info"): void {
@@ -128,9 +122,26 @@ export default function taskRecovery(pi: ExtensionAPI): void {
 		else pi.logger.info(`[gskd-recovery] ${message}`);
 	}
 
-	function current(ctx: ExtensionContext, plan: Recovery): boolean {
-		return recovery === plan && plan.generation === generation && active(ctx) &&
-			ctx.sessionManager.getSessionId() === plan.sessionId;
+	function current(ctx: ExtensionContext, episode: Recovery): boolean {
+		return recovery === episode && active(ctx);
+	}
+
+	function startRecovery(ctx: ExtensionContext, signal?: AbortSignal): Recovery {
+		const episode: Recovery = {
+			generation: ++generation, startedAt: Date.now(), attempts: 0, probes: 0, running: false, settleSignal: signal,
+		};
+		// The host may discard input listeners on reload, even for the same session ID.
+		// Listen only while there is a recovery to cancel, including host-owned retries.
+		if (ctx.mode === "tui" && ctx.hasUI) {
+			episode.unsubscribeInput = ctx.ui.onTerminalInput(data => {
+				const key = decodeKey(data, { kitty: false, backspaceIsCtrl: false });
+				if (key && key.kind !== "release" && (key.id === "escape" || key.id === "ctrl+c") && current(ctx, episode)) {
+					invalidate(ctx, "cancelled by terminal input");
+				}
+				return undefined;
+			});
+		}
+		return episode;
 	}
 
 	function ownsAssistant(ctx: ExtensionContext, message: AssistantMessage | undefined): boolean {
@@ -171,17 +182,15 @@ export default function taskRecovery(pi: ExtensionAPI): void {
 				return;
 			}
 			plan.phase = "submitted"; // Claim before the void API can synchronously re-enter.
-			episode.submittedAttempt = attempts;
-			plan.detachAbort?.();
-			plan.detachAbort = undefined;
-			render(ctx);
+			episode.submittedAttempt = episode.attempts;
+			endCooldown(ctx, plan);
 			try {
 				pi.sendMessage({
 					customType: STATUS_KEY,
 					content: RECOVERY_PROMPT,
 					display: false,
 					attribution: "agent",
-					details: { generation: episode.generation, attempt: attempts },
+					details: { generation: episode.generation, attempt: episode.attempts },
 				}, { triggerTurn: true, deliverAs: "nextTurn" });
 			} catch (error) {
 				invalidate(ctx, "host rejected recovery submission");
@@ -192,9 +201,10 @@ export default function taskRecovery(pi: ExtensionAPI): void {
 
 	function consider(ctx: ExtensionContext, message: AssistantMessage | undefined, messages: AgentMessage[], signal?: AbortSignal, settled = false): void {
 		if (signal?.aborted || (settled && recovery?.settleSignal?.aborted)) { invalidate(ctx, "cancelled"); return; }
-		if (!active(ctx) || !message) return;
+		if (!message) return;
 		const key = failureKey(message);
-		if (recovery?.failureKey === key || terminalFailureKey === key) return;
+		// Keep the deduplication boundary after cancellation: agent_end can arrive late.
+		if (lastAssistantKey === key) return;
 		const failure = classifyFailure(message);
 		if (!failure) {
 			// session_stop precedes other hooks' continuation decisions. Only the
@@ -210,108 +220,97 @@ export default function taskRecovery(pi: ExtensionAPI): void {
 				statistics.pendingElapsedMs += elapsedMs;
 			}
 			invalidate(ctx, message.stopReason === "error" ? "not a recoverable communication failure" : message.stopReason === "aborted" ? "cancelled" : "idle");
-			terminalFailureKey = key;
+			lastAssistantKey = key;
 			return;
 		}
-		releaseSchedule(ctx);
-		terminalFailureKey = key;
+		lastAssistantKey = key;
 		const missing = unpairedCalls(messages);
 		if (missing.length > 0) {
 			invalidate(ctx, `paused: ${missing.length} tool outcome(s) unpaired`);
-			terminalFailureKey = key;
 			notify(ctx, `Automatic recovery paused: no recorded result for tool call(s) ${missing.join(", ")}. OMP exposes no public repair/verification API for these unknown outcomes; inspect actual state before continuing. No tool results were fabricated.`, "warning");
 			return;
 		}
-		if (failure.kind === "suspected" && probes >= MAX_PROBES) {
+		if (failure.kind === "suspected" && recovery && recovery.probes >= MAX_PROBES) {
 			invalidate(ctx, "paused: unconfirmed communication failure probe limit");
-			terminalFailureKey = key;
 			notify(ctx, "Automatic recovery paused after two unconfirmed transport-failure probes; inspect the error before continuing.", "warning");
 			return;
 		}
-		if (failure.kind === "suspected") probes++;
-		attempts++;
-		const episode = recovery ?? {
-			generation, sessionId: ctx.sessionManager.getSessionId(), startedAt: Date.now(), failureKey: key, running: false,
-			settleSignal: signal,
-		};
-		episode.failureKey = key;
+		releaseSchedule(ctx);
+		recovery ??= startRecovery(ctx, signal);
+		const episode = recovery;
+		if (failure.kind === "suspected") episode.probes++;
+		episode.attempts++;
 		// A new failure supersedes the prior submission, including a receipt
 		// whose message_start handler has not reached this extension yet.
 		episode.submittedAttempt = undefined;
 		const plan: Schedule = {
 			leafId: ctx.sessionManager.getLeafId(), failure, phase: "cooldown",
-			deadline: Date.now() + recoveryDelay(attempts, failure.retryAfterMs),
+			deadline: Date.now() + recoveryDelay(episode.attempts, failure.retryAfterMs),
 		};
-		recovery = episode;
 		schedule = plan;
 		if (signal) {
 			const cancel = () => { if (current(ctx, episode) && schedule === plan) invalidate(ctx, "cancelled"); };
 			signal.addEventListener("abort", cancel, { once: true });
 			plan.detachAbort = () => signal.removeEventListener("abort", cancel);
 		}
-		render(ctx);
+		showCooldown(ctx, plan.deadline, episode.attempts);
 		arm(ctx, episode, plan, plan.deadline - Date.now());
 	}
 
-	function bind(ctx: ExtensionContext): void {
-		const sessionId = ctx.sessionManager.getSessionId();
-		// A fork/resume can inherit the exact assistant from an old detached
-		// notification. Only assistants persisted after this binding own work here.
+	function markHistoryBoundary(ctx: ExtensionContext): void {
+		// A late agent_end for an inherited or pre-opt-in assistant does not own new work.
 		inheritedAssistantEntryId = ctx.sessionManager.getBranch().findLast(entry => entry.type === "message" && entry.message.role === "assistant")?.id;
-		if (statisticsSessionId !== sessionId) {
-			statisticsSessionId = sessionId;
+	}
+
+	function bindSession(ctx: ExtensionContext): void {
+		invalidate(ctx, "idle");
+		const sessionId = ctx.sessionManager.getSessionId();
+		if (sessionId !== boundSessionId) {
+			boundSessionId = sessionId;
+			enabled = false;
+			lastAssistantKey = undefined;
 			statistics = { completed: 0, elapsedMs: 0, lastCompletedAt: 0, pending: 0, pendingElapsedMs: 0 };
 		}
-		unsubscribeInput?.();
-		unsubscribeInput = undefined;
-		if (ctx.agent.kind === "main" && ctx.mode === "tui") {
-			unsubscribeInput = ctx.ui.onTerminalInput(data => {
-				const key = decodeKey(data, { kitty: false, backspaceIsCtrl: false });
-				if (key && key.kind !== "release" && (key.id === "escape" || key.id === "ctrl+c")) {
-					invalidate(ctx, "cancelled by terminal input");
-				}
-				// Observe only: never consume or rewrite normal terminal input.
-				return undefined;
-			});
-		}
-		render(ctx);
+		if (enabled) markHistoryBoundary(ctx);
 	}
 
 	pi.on("session_start", (_event, ctx) => {
-		enabled = ctx.agent.kind === "main";
-		invalidate(ctx, "idle");
-		bind(ctx);
+		enabled = false;
+		bindSession(ctx);
 	});
 	pi.on("input", (event, ctx) => {
+		if (!active(ctx)) return;
 		reportPending(ctx);
-		if (!/^\/gskd-recovery(?:\s|$)/.test(event.text.trim())) invalidate(ctx, "superseded by user input");
+		if (recovery && !/^\/gskd-recovery(?:\s|$)/.test(event.text.trim())) invalidate(ctx, "superseded by user input");
 	});
 	pi.on("before_agent_start", (event, ctx) => {
+		if (!recovery) return;
 		// A recovery submission must not invalidate its own continuation.
-		if (recovery?.submittedAttempt !== undefined && event.prompt === RECOVERY_PROMPT) return;
+		if (recovery.submittedAttempt !== undefined && event.prompt === RECOVERY_PROMPT) return;
 		invalidate(ctx, "new user turn");
 	});
 	pi.on("message_start", (event, ctx) => {
+		if (!recovery) return;
 		const message = event.message;
 		if (message.role === "user") invalidate(ctx, "superseded by user message");
-		else if (message.role === "custom" && message.customType === STATUS_KEY && recovery?.submittedAttempt !== undefined) {
+		else if (message.role === "custom" && message.customType === STATUS_KEY && recovery.submittedAttempt !== undefined) {
 			const details = message.details as { generation?: number; attempt?: number } | undefined;
 			if (details?.generation === recovery.generation && details.attempt === recovery.submittedAttempt && current(ctx, recovery)) {
 				recovery.running = true;
 				recovery.submittedAttempt = undefined;
 				releaseSchedule(ctx);
 				diagnostic = "running";
-				render(ctx);
 			}
 		}
 	});
 	pi.on("session_stop", (event, ctx) => {
-		if (event.session_id !== ctx.sessionManager.getSessionId()) return;
+		if (!active(ctx) || event.session_id !== boundSessionId) return;
 		const message = event.last_assistant_message;
 		if (recovery) recovery.settleSignal = event.signal;
 		consider(ctx, message?.role === "assistant" ? message : lastAssistant(event.messages), event.messages, event.signal);
 	});
 	pi.on("agent_end", (event, ctx) => {
+		if (!active(ctx)) return;
 		const message = lastAssistant(event.messages);
 		if (!ownsAssistant(ctx, message)) return;
 		if (event.willContinue || event.awaitingAsyncWork) {
@@ -326,27 +325,26 @@ export default function taskRecovery(pi: ExtensionAPI): void {
 	// Exhaustion is followed by session_stop/terminal agent_end; do not schedule
 	// from retry-end itself. Cancellation can leave an older normal assistant tail.
 	pi.on("auto_retry_end", (event, ctx) => {
-		if (!event.success && event.finalError === "Retry cancelled") invalidate(ctx, "cancelled");
+		if (recovery && !event.success && event.finalError === "Retry cancelled") invalidate(ctx, "cancelled");
 	});
 	pi.on("auto_compaction_end", (event, ctx) => {
-		if (event.aborted) invalidate(ctx, "cancelled");
+		if (recovery && event.aborted) invalidate(ctx, "cancelled");
 	});
 	for (const event of ["session_before_switch", "session_before_branch", "session_before_tree"] as const) {
 		pi.on(event, (_event, ctx) => invalidate(ctx, "session context changing"));
 	}
 	for (const event of ["session_switch", "session_branch", "session_tree"] as const) {
-		pi.on(event, (_event, ctx) => { invalidate(ctx, "idle"); bind(ctx); });
+		pi.on(event, (_event, ctx) => bindSession(ctx));
 	}
 	pi.on("session_shutdown", (_event, ctx) => {
+		enabled = false;
 		invalidate(ctx, "shutdown");
-		unsubscribeInput?.();
-		unsubscribeInput = undefined;
-		ctx.ui.setWidget(STATUS_KEY, undefined);
 	});
 
 	pi.registerCommand("gskd-recovery", {
 		description: "Show or control automatic communication-failure recovery: status | on | off",
 		handler: async (args, ctx) => {
+			if (ctx.sessionManager.getSessionId() !== boundSessionId) bindSession(ctx);
 			reportPending(ctx);
 			const action = args.trim() || "status";
 			if (action === "off") {
@@ -355,14 +353,16 @@ export default function taskRecovery(pi: ExtensionAPI): void {
 				invalidate(ctx, "disabled");
 				if (ownTurnRunning) ctx.abort();
 			} else if (action === "on") {
-				enabled = ctx.agent.kind === "main";
-				invalidate(ctx, "idle; applies to subsequent failures");
+				if (!enabled && ctx.agent.kind === "main") {
+					markHistoryBoundary(ctx);
+					enabled = true;
+					diagnostic = "idle; applies to subsequent failures";
+				}
 			} else if (action !== "status") {
 				notify(ctx, "Usage: /gskd-recovery status|on|off", "warning");
 				return;
 			}
-			render(ctx);
-			const state = schedule ? `${schedule.phase}; attempt=${attempts}; probes=${probes}/${MAX_PROBES}; reason=${schedule.failure.reason}; retryAt=${new Date(schedule.deadline).toISOString()}` : diagnostic;
+			const state = schedule && recovery ? `${schedule.phase}; attempt=${recovery.attempts}; probes=${recovery.probes}/${MAX_PROBES}; reason=${schedule.failure.reason}; retryAt=${new Date(schedule.deadline).toISOString()}` : diagnostic;
 			const summary = `Completed recoveries: ${statistics.completed}; total recovery time: ${Math.ceil(statistics.elapsedMs / 1000)}s; last completed: ${statistics.completed ? new Date(statistics.lastCompletedAt).toISOString() : "never"}.`;
 			notify(ctx, summary);
 			notify(ctx, `gskd-recovery: ${active(ctx) ? "on" : "off"}; ${state}. Main sessions only. Cooldown: 30/60/120/300s + jitter, respecting available retry hints. Existing receipts retained. Cancellation uses settle AbortSignal and TUI Esc/Ctrl-C; raw non-TUI aborts without a settle signal and already dispatched void submissions cannot be retracted by the public API.`);

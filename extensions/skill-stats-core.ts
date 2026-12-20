@@ -68,6 +68,7 @@ export class StatsStore {
 					data TEXT NOT NULL
 				);
 				CREATE INDEX IF NOT EXISTS events_cwd_at ON events (cwd, at, id);
+				CREATE INDEX IF NOT EXISTS reads_by_session ON events (cwd, session, at) WHERE kind = 'read';
 			`);
 			// SQLite inherits database permissions for newly created WAL/SHM files;
 			// also tighten sidecars left by an older, less-private writer.
@@ -90,6 +91,33 @@ export class StatsStore {
 	}
 
 	events(cwd?: string): StatsEvent[] { return readEvents(this.db, cwd); }
+
+	observations(cwd: string | undefined, since: number, skill?: string, feedbackOnly = false): StatsEvent[] {
+		const filters = ["at >= ?", "(kind != 'feedback' OR json_extract(data, '$.origin') = 'explicit')",
+			feedbackOnly ? "kind = 'feedback'" : "kind != 'analysis'"];
+		const args: (string | number)[] = [since];
+		if (cwd !== undefined) { filters.push("cwd = ?"); args.push(cwd); }
+		if (skill) { filters.push("json_extract(data, '$.skill') = ?"); args.push(skill); }
+		return this.db.query<EventRow, (string | number)[]>(`SELECT ${eventColumns} FROM events WHERE ${filters.join(" AND ")} ORDER BY at, rowid`)
+			.all(...args).map(row => ({ ...row, data: JSON.parse(row.data) }));
+	}
+
+	summary(cwd?: string, since = 0, skill?: string): string {
+		return summarize(this.observations(cwd, since, skill));
+	}
+
+	nearbyReads(cwd: string, session: string, branches: Set<string>) {
+		const rows = this.db.query<Pick<EventRow, "id" | "branch" | "data">, [string, string]>(
+			`SELECT id, branch, data FROM events WHERE cwd = ? AND session = ? AND kind = 'read' ORDER BY at DESC, rowid DESC`);
+		const recent = [];
+		for (const row of rows.iterate(cwd, session)) {
+			if (row.branch !== null && !branches.has(row.branch)) continue;
+			const { skill, source, version } = JSON.parse(row.data);
+			recent.push({ id: row.id, skill, source, version });
+			if (recent.length === 5) break;
+		}
+		return recent.reverse();
+	}
 }
 
 /** Query the live WAL through SQLite; never create a missing source or copy DB files. */
@@ -108,7 +136,6 @@ export function statisticsSnapshot(path: string, cwd?: string): StatisticsSnapsh
 	} finally { db.close(); }
 }
 
-type Feedback = { id?: string; text: string; state: "confirmed" | "rejected" | "unconfirmed"; evidence: string[] };
 type SkillGroup = {
 	skill: string;
 	source: string;
@@ -117,19 +144,13 @@ type SkillGroup = {
 	sessions: Map<string, number>;
 	files: Map<string, { file: string; version: string; section: string; reads: number; bytes: number }>;
 	lastRead?: number;
-	explicit: Feedback[];
-	candidates: Feedback[];
+	explicit: string[];
 };
 
 /** Observed reads and attributed feedback only; read counts are not success scores. */
-export function summarize(events: StatsEvent[]): string {
+function summarize(events: StatsEvent[]): string {
 	const groups = new Map<string, SkillGroup>();
 	const sessions = new Set<string>();
-	const covered = new Set<string>();
-	const statuses = { started: 0, completed: 0, failed: 0, cancelled: 0 };
-	const coverage: string[] = [];
-	const decisions = new Map<string, { at: number; state: "confirmed" | "rejected" }>();
-	const candidateIds = new Set<string>();
 	let availability = 0;
 	function group(data: Record<string, unknown>): SkillGroup | undefined {
 		if (typeof data.skill !== "string" || !data.skill) return undefined;
@@ -137,19 +158,10 @@ export function summarize(events: StatsEvent[]): string {
 		const key = JSON.stringify([data.skill, source]);
 		let value = groups.get(key);
 		if (!value) {
-			value = { skill: data.skill, source, entries: 0, references: 0, sessions: new Map(), files: new Map(), explicit: [], candidates: [] };
+			value = { skill: data.skill, source, entries: 0, references: 0, sessions: new Map(), files: new Map(), explicit: [] };
 			groups.set(key, value);
 		}
 		return value;
-	}
-	function feedback(data: Record<string, unknown>, explicit: boolean, id?: string): void {
-		if (!explicit && id && candidateIds.has(id)) return;
-		const target = group(data);
-		if (!target || typeof data.text !== "string") return;
-		const item: Feedback = { id, text: data.text, state: "unconfirmed",
-			evidence: Array.isArray(data.evidence) ? data.evidence.filter((value): value is string => typeof value === "string") : [] };
-		if (!explicit && id) candidateIds.add(id);
-		(explicit ? target.explicit : target.candidates).push(item);
 	}
 	for (const event of events) {
 		sessions.add(event.session);
@@ -173,46 +185,12 @@ export function summarize(events: StatsEvent[]): string {
 			}
 			target.lastRead = Math.max(target.lastRead ?? -Infinity, event.at);
 		} else if (event.kind === "feedback") {
-			if (event.data.origin === "model" && typeof event.data.candidateId === "string"
-				&& (event.data.decision === "confirm" || event.data.decision === "reject")) {
-				const previous = decisions.get(event.data.candidateId);
-				if (!previous || event.at >= previous.at) {
-					decisions.set(event.data.candidateId, { at: event.at,
-						state: event.data.decision === "confirm" ? "confirmed" : "rejected" });
-				}
-			} else if (event.data.origin === "explicit" || event.data.origin === "model") {
-				feedback(event.data, event.data.origin === "explicit",
-					typeof event.data.candidateId === "string" ? event.data.candidateId : event.id);
-			}
-		} else if (event.kind === "availability") availability++;
-		else if (event.kind === "analysis") {
-			const status = event.data.status;
-			if (typeof status === "string" && Object.hasOwn(statuses, status)) statuses[status as keyof typeof statuses]++;
-			if (status !== "completed") continue;
-			if (Array.isArray(event.data.entryIds)) {
-				for (const id of event.data.entryIds) if (typeof id === "string") covered.add(JSON.stringify([event.session, id]));
-			}
-			if (event.data.coverage !== undefined) coverage.push(JSON.stringify(event.data.coverage));
-			if (Array.isArray(event.data.candidates)) {
-				for (const [index, candidate] of event.data.candidates.entries()) {
-					if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
-						feedback(candidate as Record<string, unknown>, false, `${event.id}:${index}`);
-					}
-				}
-			}
-		}
+			if (typeof event.data.text === "string") group(event.data)?.explicit.push(event.data.text);
+		} else availability++;
 	}
-	const lines = ["Skill insights", `Events: ${events.length}; unique sessions: ${sessions.size}; availability observations: ${availability}`,
-		`Analysis: ${statuses.started} started, ${statuses.completed} completed, ${statuses.failed} failed, ${statuses.cancelled} cancelled`,
-		`Analysis coverage: ${covered.size} conversation fragments covered by completed runs`];
-	for (const detail of coverage) lines.push(`Coverage detail: ${detail}`);
+	const lines = ["Skill insights", `Events: ${events.length}; unique sessions: ${sessions.size}; availability observations: ${availability}`];
 	if (!groups.size) lines.push("No skill reads or attributed feedback recorded.");
 	for (const item of [...groups.values()].sort((a, b) => a.skill.localeCompare(b.skill) || a.source.localeCompare(b.source))) {
-		const counts = { confirmed: 0, rejected: 0, unconfirmed: 0 };
-		for (const value of item.candidates) {
-			if (value.id) value.state = decisions.get(value.id)?.state ?? "unconfirmed";
-			counts[value.state]++;
-		}
 		let repeatedSessions = 0;
 		let repeatReads = 0;
 		for (const count of item.sessions.values()) {
@@ -221,18 +199,13 @@ export function summarize(events: StatsEvent[]): string {
 		lines.push("", `${item.skill} [${item.source}]`,
 			`  Reads: ${item.entries} entry, ${item.references} reference; unique sessions: ${item.sessions.size}`,
 			`  Last read: ${item.lastRead === undefined ? "never" : new Date(item.lastRead).toISOString()}`,
-			`  Explicit feedback: ${item.explicit.length}; model candidates: ${item.candidates.length}`);
-		lines.push(`  Repeated sessions: ${repeatedSessions}; repeat reads: ${repeatReads}`,
-			`  Candidate decisions: ${counts.confirmed} confirmed, ${counts.rejected} rejected, ${counts.unconfirmed} unconfirmed`);
+			`  Explicit feedback: ${item.explicit.length}`,
+			`  Repeated sessions: ${repeatedSessions}; repeat reads: ${repeatReads}`);
 		for (const file of [...item.files.values()].sort((a, b) => a.file.localeCompare(b.file) || a.version.localeCompare(b.version))) {
 			lines.push(`  ${file.section}: ${file.file}; version: ${file.version}; reads: ${file.reads}; returned bytes: ${file.bytes}`);
 		}
-		for (const value of item.explicit) lines.push(`  Explicit: ${value.text}`);
-		for (const value of item.candidates) {
-			lines.push(`  Candidate (${value.state}): ${value.text}`);
-			if (value.evidence.length) lines.push(`    Evidence: ${value.evidence.join(", ")}`);
-		}
+		for (const text of item.explicit) lines.push(`  Explicit: ${text}`);
 	}
-	lines.push("", "Reads are observations, not evidence of skill success; model candidates are not explicit user feedback.");
+	lines.push("", "Reads are observations, not evidence of skill success.");
 	return lines.join("\n");
 }

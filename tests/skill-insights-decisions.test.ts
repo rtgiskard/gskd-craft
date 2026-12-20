@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 
-test("SDK feedback commands preserve canonical decisions, ledger order and raw feedback", async () => {
+test("SDK feedback commands preserve raw feedback and exclude historical candidates", async () => {
 	const root = await mkdtemp(join(tmpdir(), "gskd-insights-decision-"));
 	try {
 		// A separate process keeps the SDK profile environment isolated from other tests.
@@ -27,39 +27,18 @@ try {
  const candidate = { skill: "review", text: "Discuss before implementing", category: "execution", polarity: "correction", evidence: ["entry#0"] };
  store.record({ ...base, id: "analysis-example", kind: "analysis", at: 1000, data: { status: "completed", candidates: [candidate, { ...candidate, text: "Keep unrelated settings unchanged" }] } });
  store.record({ ...base, id: "prior-confirmation", kind: "feedback", at: 1001, data: { ...candidate, origin: "model", candidateId: "analysis-example:1", decision: "confirm", confirmed: true } });
- for (const [command, candidateId, decision] of [
-  ["feedback confirm analysis-example:00", "analysis-example:0", "confirm"],
-  ["feedback reject analysis-example:001", "analysis-example:1", "reject"],
-  ["feedback confirm analysis-example:0", "analysis-example:0", "confirm"],
-  ["feedback reject analysis-example:1", "analysis-example:1", "reject"],
- ]) {
-  const before = new Set(store.events(root).map(row => row.id));
-  await session.prompt("/gskd-insights " + command);
-  const added = store.events(root).filter(row => row.kind === "feedback" && !before.has(row.id));
-  assert.deepEqual(added.map(row => ({ candidateId: row.data.candidateId, decision: row.data.decision })), [{ candidateId, decision }]);
- }
- // Equal timestamps are ordered by their durable receipt order, never UUID spelling.
- const decisionAt = Date.now() + 1000;
- store.record({ ...base, id: "z-confirmation", kind: "feedback", at: decisionAt, data: { ...candidate, origin: "model", candidateId: "analysis-example:1", decision: "confirm", confirmed: true } });
- store.record({ ...base, id: "a-rejection", kind: "feedback", at: decisionAt, data: { ...candidate, origin: "model", candidateId: "analysis-example:1", decision: "reject", confirmed: false } });
- await session.prompt("/gskd-insights review");
- const summary = notices.at(-1);
- assert(summary.includes("1 confirmed, 1 rejected, 0 unconfirmed"), summary);
- assert(summary.includes("model candidates: 2"), summary);
- store.record({ ...base, id: "mixed-skills", kind: "analysis", at: 1002, data: { status: "completed", candidates: [{ ...candidate, skill: "other" }, candidate] } });
- await session.prompt("/gskd-insights feedback confirm mixed-skills:1");
- await session.prompt("/gskd-insights review");
- assert(notices.at(-1).includes("2 confirmed, 1 rejected, 0 unconfirmed"), notices.at(-1));
- assert(notices.at(-1).includes("model candidates: 3"), notices.at(-1));
- await session.prompt("/gskd-insights other");
- assert(notices.at(-1).includes("0 confirmed, 0 rejected, 1 unconfirmed"), notices.at(-1));
- assert(notices.at(-1).includes("model candidates: 1"), notices.at(-1));
+ await session.prompt("/gskd-insights feedback list");
+ assert.equal(notices.at(-1), "No feedback records.");
+ await session.prompt("/gskd-insights feedback confirm analysis-example:0");
+ await session.prompt("/gskd-insights feedback reject analysis-example:1");
+ assert.equal(store.events(root).filter(row => row.kind === "feedback").length, 1);
  for (const [prefix, raw, skill, polarity] of [
   ["feedback", "first line\\n\\t  indented  second line  ", "unknown", "unknown"],
   ["feedback --skill review", "  preserve   spacing\\n\\tcode();  ", "review", "unknown"],
   ["feedback + --skill review", "\\n  exact  positive\\ttext  ", "review", "positive"],
   ["feedback -", "  needs correction\\n  details  ", "unknown", "problem"],
   ["feedback +", "helpful", "unknown", "positive"],
+  ["feedback", "confirm the target first", "unknown", "unknown"],
   ["feedback - --skill review", "wrong target", "review", "problem"],
  ]) {
   const before = new Set(store.events(root).map(row => row.id));
@@ -67,6 +46,10 @@ try {
   const added = store.events(root).filter(row => row.kind === "feedback" && !before.has(row.id));
   assert.deepEqual(added.map(row => ({ text: row.data.text, skill: row.data.skill, polarity: row.data.polarity })), [{ text: raw, skill, polarity }]);
  }
+ await session.prompt("/gskd-insights feedback list review");
+ assert(notices.at(-1).includes("wrong target"));
+ assert(!notices.at(-1).includes("Discuss before implementing"));
+ assert(!notices.at(-1).includes("helpful"));
  assert.deepEqual(errors, []);
 } finally { store.close(); await session.dispose(); }
 `;

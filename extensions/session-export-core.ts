@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
+import { sessionHeaderFromPrefix } from "@oh-my-pi/pi-coding-agent/session/session-header-id";
 import { constants } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, type FileHandle, lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { createHash, randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { statisticsSnapshot, type StatisticsSnapshot } from "./skill-stats-core";
@@ -81,41 +82,49 @@ async function snapshot(file: SourceFile, signal?: AbortSignal): Promise<Buffer>
 		if (!file.transcript) return bytes;
 		// The host persists one newline-terminated event at a time. A partial last
 		// write is not an event, even when its prefix happens to parse as JSON.
-		const complete = bytes.subarray(0, bytes.lastIndexOf(10) + 1);
-		for (const line of complete.toString("utf8").split("\n")) {
-			if (!line.trim()) continue;
-			try { JSON.parse(line); }
-			catch { throw new Error(`Malformed complete JSONL event in ${file.path}`); }
-		}
-		return complete;
+		return bytes.subarray(0, bytes.lastIndexOf(10) + 1);
 	} finally { await handle.close(); }
+}
+
+// Discovery reads through the checked file descriptor. Staging must parse the
+// snapshot's own header, not reuse a result that could predate a rewrite.
+async function headerPrefix(source: FileHandle | Buffer) {
+	const size = Buffer.isBuffer(source) ? source.length : (await source.stat()).size;
+	for (const limit of [16 * 1024, 1024 * 1024]) {
+		let bytes: Buffer;
+		if (Buffer.isBuffer(source)) {
+			bytes = source.subarray(0, limit);
+		} else {
+			bytes = Buffer.allocUnsafe(Math.min(size, limit));
+			let offset = 0;
+			while (offset < bytes.length) {
+				const { bytesRead } = await source.read(bytes, offset, bytes.length - offset, offset);
+				if (!bytesRead) break;
+				offset += bytesRead;
+			}
+			bytes = bytes.subarray(0, offset);
+		}
+		const prefix = sessionHeaderFromPrefix(bytes);
+		// A parseable final object without its newline is still an in-flight write.
+		if (prefix && bytes.indexOf(10, prefix.end) !== -1) return prefix;
+		if (bytes.length < limit || size <= limit) return undefined;
+	}
 }
 
 async function sessionHeader(file: SourceFile): Promise<Session | undefined> {
 	await assertContained(file.root, file.path);
 	const handle = await open(file.path, constants.O_RDONLY | constants.O_NOFOLLOW);
 	try {
-		// Current host files start with an optional fixed-width title slot, then
-		// the session header. Do not read unrelated projects' transcript bodies.
-		const buffer = Buffer.alloc(64 * 1024);
-		const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-		const complete = buffer.subarray(0, bytesRead).toString("utf8").split("\n").slice(0, -1);
-		for (const line of complete.slice(0, 2)) {
-			let header: Record<string, unknown>;
-			try { header = JSON.parse(line); } catch { continue; }
-			if (header?.type !== "session") continue;
-			if (typeof header.id !== "string" || typeof header.cwd !== "string") {
-				throw new Error(`Invalid session header: ${file.path}`);
-			}
-			return { ...file, transcript: true, id: header.id, cwd: await canonical(header.cwd),
-				parent: typeof header.parentSession === "string" ? header.parentSession : undefined };
-		}
-		return undefined;
+		const prefix = await headerPrefix(handle);
+		if (!prefix) return undefined;
+		const { id, cwd, parentSession } = prefix.header;
+		if (typeof cwd !== "string") throw new Error(`Invalid session header: ${file.path}`);
+		return { ...file, transcript: true, id, cwd: await canonical(cwd), parent: typeof parentSession === "string" ? parentSession : undefined };
 	} finally { await handle.close(); }
 }
 
 /** Historical names are lineage keys, never paths to open or add to the archive. */
-function historicalSessionPaths(header: Record<string, unknown>, file: SourceFile): string[] {
+function historicalSessionPaths(header: { previousSessionFiles?: string[] }, file: SourceFile): string[] {
 	if (!Array.isArray(header.previousSessionFiles)) return [];
 	const paths = new Set<string>();
 	for (const previous of header.previousSessionFiles) {
@@ -128,9 +137,11 @@ function historicalSessionPaths(header: Record<string, unknown>, file: SourceFil
 	return [...paths];
 }
 
-async function discoverSessions(root: string, prefix: string, buckets: boolean): Promise<Session[]> {
+async function discoverSessions(sessionsRoot: string, sessionDir?: string): Promise<Session[]> {
 	const sessions: Session[] = [];
-	async function directory(path: string, descend: boolean): Promise<void> {
+	let covered = false;
+	async function directory(path: string, root: string, prefix: string): Promise<void> {
+		if (path === sessionDir) covered = true;
 		let entries;
 		try { entries = await readdir(path, { withFileTypes: true }); }
 		catch (error) { if (codeIs(error, "ENOENT")) return; throw error; }
@@ -140,22 +151,30 @@ async function discoverSessions(root: string, prefix: string, buckets: boolean):
 			if (entry.isFile() && entry.name.endsWith(".jsonl")) {
 				const header = await sessionHeader({ path: child, root, member: `${prefix}/${relative(root, child).split(sep).join("/")}` });
 				if (header) sessions.push(header);
-			} else if (descend && entry.isDirectory()) {
+			} else if (path === sessionsRoot && entry.isDirectory()) {
 				// Only project buckets here; child transcripts are captured with the
 				// selected session's artifacts, not mistaken for project roots.
 				try { await lstat(`${child}.jsonl`); }
-				catch (error) { if (codeIs(error, "ENOENT")) { await directory(child, false); continue; } throw error; }
+				catch (error) {
+					if (!codeIs(error, "ENOENT")) throw error;
+					await directory(child, root, prefix);
+				}
 			} else if (entry.isSymbolicLink() && entry.name.endsWith(".jsonl")) {
 				throw new Error(`Export refuses symbolic link: ${child}`);
 			}
 		}
 	}
-	await directory(root, buckets);
+	await directory(sessionsRoot, sessionsRoot, "sessions");
+	// The host normally returns a project bucket already visited above.
+	if (sessionDir && !covered) {
+		if (within(sessionsRoot, sessionDir)) await directory(sessionDir, sessionsRoot, "sessions");
+		else await directory(sessionDir, sessionDir, `sessions-custom/${digest(sessionDir).slice(0, 12)}`);
+	}
 	return sessions;
 }
 
-async function collectFiles(sessions: Session[]): Promise<SourceFile[]> {
-	const files = new Map<string, SourceFile>();
+async function collectFiles(session: Session): Promise<SourceFile[]> {
+	const files: SourceFile[] = [session];
 	async function artifacts(path: string, root: string, member: string): Promise<void> {
 		let entries;
 		try { await assertContained(root, path); entries = await readdir(path, { withFileTypes: true }); }
@@ -169,21 +188,19 @@ async function collectFiles(sessions: Session[]): Promise<SourceFile[]> {
 			if (entry.isDirectory()) await artifacts(child, root, childMember);
 			else if (entry.isFile()) {
 				const file: SourceFile = { path: child, root, member: childMember };
-				const session = child.endsWith(".jsonl") ? await sessionHeader(file) : undefined;
-				files.set(child, session ?? file);
+				const transcript = child.endsWith(".jsonl") ? await sessionHeader(file) : undefined;
+				files.push(transcript ?? file);
 			}
 			else throw new Error(`Export source is not a regular file: ${child}`);
 		}
 	}
-	for (const session of sessions) {
-		files.set(session.path, session);
-		await artifacts(session.path.slice(0, -6), session.root, session.member.slice(0, -6));
-	}
-	return [...files.values()].sort((a, b) => a.member.localeCompare(b.member));
+	await artifacts(session.path.slice(0, -6), session.root, session.member.slice(0, -6));
+	return files.sort((a, b) => a.member.localeCompare(b.member));
 }
 
-function blobReferences(bytes: Buffer): Set<string> {
-	const hashes = new Set<string>();
+async function scanTranscript(bytes: Buffer, path: string, hashes: Set<string>) {
+	const prefix = await headerPrefix(bytes);
+	if (!prefix) throw new Error(`Invalid session header: ${path}`);
 	// References occur inside persisted JSON values, not arbitrary prose that
 	// happens to mention the prefix. Source paths and file:// links are not read.
 	const visit = (value: unknown): void => {
@@ -191,8 +208,18 @@ function blobReferences(bytes: Buffer): Set<string> {
 		else if (Array.isArray(value)) for (const item of value) visit(item);
 		else if (value && typeof value === "object") for (const item of Object.values(value)) visit(item);
 	};
-	for (const line of bytes.toString("utf8").split("\n")) if (line.trim()) visit(JSON.parse(line));
-	return hashes;
+	visit(prefix.header);
+	for (let start = prefix.end; start < bytes.length;) {
+		const end = bytes.indexOf(10, start);
+		const line = bytes.toString("utf8", start, end);
+		start = end + 1;
+		if (!line.trim()) continue;
+		let record: unknown;
+		try { record = JSON.parse(line); }
+		catch { throw new Error(`Malformed complete JSONL event in ${path}`); }
+		visit(record);
+	}
+	return prefix.header;
 }
 
 async function command(binary: string, args: string[], signal?: AbortSignal): Promise<void> {
@@ -228,11 +255,7 @@ export async function exportSessions(options: ExportOptions): Promise<ExportResu
 	}
 	let staging: string | undefined;
 	try {
-		const candidates = options.statsOnly ? [] : await discoverSessions(sessionsRoot, "sessions", true);
-		if (custom && custom !== sessionsRoot) {
-			const prefix = external ? `sessions-custom/${digest(external).slice(0, 12)}` : `sessions/${relative(sessionsRoot, custom).split(sep).join("/")}`;
-			candidates.push(...await discoverSessions(custom, prefix, false));
-		}
+		const candidates = options.statsOnly ? [] : await discoverSessions(sessionsRoot, custom);
 		const selected = candidates.filter(session => options.all || session.cwd === cwd);
 		// Resolve descendants by either persisted parent ID or transcript path.
 		const children = new Map<string, Session[]>();
@@ -248,7 +271,7 @@ export async function exportSessions(options: ExportOptions): Promise<ExportResu
 		const collected = new Set<string>();
 		async function enqueue(session: Session): Promise<void> {
 			if (collected.has(session.path)) return;
-			for (const file of await collectFiles([session])) {
+			for (const file of await collectFiles(session)) {
 				if (collected.has(file.path)) continue;
 				collected.add(file.path);
 				files.push(file);
@@ -289,15 +312,11 @@ export async function exportSessions(options: ExportOptions): Promise<ExportResu
 		async function stage(file: SourceFile): Promise<void> {
 			const bytes = await snapshot(file, signal);
 			if (file.transcript) {
-				for (const hash of blobReferences(bytes)) blobs.add(hash);
-				for (const line of bytes.toString("utf8").split("\n").slice(0, 2)) {
-					if (!line.trim()) continue;
-					const header = JSON.parse(line);
-					if (header?.type !== "session") continue;
-					if (typeof header.id === "string") await descendants(header.id);
-					await descendants(file.path);
-					for (const path of historicalSessionPaths(header, file)) await descendants(path);
-					if (typeof header.seanceSource !== "string") continue;
+				const header = await scanTranscript(bytes, file.path, blobs);
+				await descendants(header.id);
+				await descendants(file.path);
+				for (const path of historicalSessionPaths(header, file)) await descendants(path);
+				if ("seanceSource" in header && typeof header.seanceSource === "string") {
 					const dependencyPath = resolve(header.seanceSource);
 					if (!collected.has(dependencyPath)) await enqueue(await sourceSession(dependencyPath));
 				}
@@ -343,11 +362,11 @@ export async function exportSessions(options: ExportOptions): Promise<ExportResu
 				+ (statistics ? `${options.statsOnly ? "" : " "}Statistics contain persisted events from a logical database snapshot; no analysis was triggered.` : ""),
 			files: inventory,
 		}, null, 2) + "\n", { mode: 0o600 });
-		// Separate processes give missing tar and missing zstd distinct dependency errors.
-		const tar = join(staging, "snapshot.tar");
+		for (const tool of ["tar", "zstd"]) {
+			if (!Bun.which(tool, { PATH: process.env.PATH })) throw new Error(`Session export requires '${tool}' on PATH; install it before exporting.`);
+		}
 		const compressed = join(staging, "snapshot.tar.zst");
-		await command("tar", ["-cf", tar, "-C", payload, "."], signal);
-		await command("zstd", ["-q", "-f", tar, "-o", compressed], signal);
+		await command("tar", ["--zstd", "-cf", compressed, "-C", payload, "."], signal);
 		signal?.throwIfAborted();
 		await chmod(compressed, 0o600);
 		const filename = `omp-export_${localTime}_${batchId}.tar.zst`;

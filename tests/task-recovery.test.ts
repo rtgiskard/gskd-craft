@@ -11,6 +11,8 @@ interface Harness {
 	sent: Array<{ message: { customType: string; content: string; details: unknown }; options: unknown }>;
 	notices: string[];
 	status: string[];
+	readonly listening: boolean;
+	readonly branchReads: number;
 	aborts: number;
 	timers: number;
 	emit(event: string, payload?: Record<string, unknown>): void;
@@ -19,6 +21,7 @@ interface Harness {
 	persist(messages: TestMessage[]): void;
 	command(args: string): void;
 	terminal(data: string): unknown;
+	dropTerminalListeners(): void;
 	advance(ms: number): void;
 	fireNext(): void;
 	activity(options: Activity): void;
@@ -31,7 +34,12 @@ function assistant(timestamp = 1, stopReason: AssistantMessage["stopReason"] = "
 function withHarness(run: (h: Harness) => void) {
 	const h = harness();
 	const clock = spyOn(Date, "now").mockImplementation(() => h.now);
-	try { h.emit("session_start"); run(h); }
+	try {
+		h.emit("session_start");
+		h.command("on");
+		h.notices.length = 0;
+		run(h);
+	}
 	finally { clock.mockRestore(); }
 }
 
@@ -53,10 +61,14 @@ function harness(): Harness {
 	let kind = "main";
 	let aborts = 0;
 	let history: TestMessage[] = [];
+	let branchReads = 0;
 	const ctx = {
 		get agent() { return { kind }; }, mode: "tui", hasUI: true,
 		sessionManager: { getSessionId: () => sessionId, getLeafId: () => leafId,
-			getBranch: () => history.map((message, index) => ({ id: `${index}:${message.role}:${message.timestamp}`, type: "message", message })) },
+			getBranch: () => {
+				branchReads++;
+				return history.map((message, index) => ({ id: `${index}:${message.role}:${message.timestamp}`, type: "message", message }));
+			} },
 		ui: { setWidget: (_key: string, content: ((tui: unknown, theme: unknown) => { render(width: number): string[] }) | undefined) => {
 			status.push(content ? content(undefined, { fg: (_color: string, text: string) => text }).render(80).join("\n") : "");
 		},
@@ -79,6 +91,8 @@ function harness(): Harness {
 	taskRecovery(api);
 	return {
 		get now() { return now; }, sent, notices, status,
+		get listening() { return input !== undefined; },
+		get branchReads() { return branchReads; },
 		get aborts() { return aborts; }, get timers() { return timers.size; },
 		emit(event: string, payload: Record<string, unknown> = {}) {
 			// Normal delivery follows persistence; detached delivery deliberately
@@ -94,6 +108,7 @@ function harness(): Harness {
 		},
 		command(args: string) { commands.get("gskd-recovery")!.handler(args, ctx); },
 		terminal(data: string) { return input?.(data); },
+		dropTerminalListeners() { input = undefined; },
 		fireNext() {
 			const deadline = Math.min(...[...timers.values()].map(timer => timer.at));
 			if (!Number.isFinite(deadline)) throw new Error("No recovery timer was scheduled");
@@ -114,6 +129,82 @@ function harness(): Harness {
 			sessionId = options.sessionId ?? sessionId; leafId = options.leafId ?? leafId; kind = options.kind ?? kind;
 		},
 	};
+}
+
+test("a fresh main session only recovers failures after explicit opt-in", () => {
+	const h = harness();
+	h.emit("session_start");
+	h.stop();
+	expect(h.timers).toBe(0);
+	h.command("on");
+	expect(h.timers).toBe(0);
+	h.stop(assistant(2));
+	expect(h.timers).toBe(1);
+});
+
+test("disabled recovery avoids terminal listeners, branch reads and widget updates", () => {
+	const h = harness();
+	h.emit("session_start");
+	for (const failure of [assistant(1), assistant(2)]) {
+		expect(h.listening).toBe(false);
+		const reads = h.branchReads;
+		const updates = h.status.length;
+		h.emit("input", { text: "task" });
+		h.stop(failure);
+		h.emit("agent_end", { messages: [failure] });
+		expect(h.branchReads).toBe(reads);
+		expect(h.status).toHaveLength(updates);
+		h.command("on");
+		expect(h.listening).toBe(false);
+		h.detached("agent_end", { messages: [failure] });
+		expect(h.timers).toBe(0);
+		h.command("off");
+	}
+});
+
+for (const [name, key] of [["Esc", "\u001b"], ["Ctrl-C", "\u0003"]]) {
+	test(`${name} cancels a new cooldown after the host drops listeners on same-session reload`, () => withHarness(h => {
+		h.stop();
+		expect(h.listening).toBe(true);
+		h.emit("session_before_switch", { reason: "resume" });
+		h.dropTerminalListeners();
+		h.emit("session_switch", { reason: "resume" });
+		expect(h.timers).toBe(0);
+		h.stop(assistant(2));
+		expect(h.timers).toBe(1);
+		expect(h.status.at(-1)).toContain("Esc to cancel");
+		h.terminal(key);
+		expect(h.status.at(-1)).toBe("");
+		expect(h.listening).toBe(false);
+		h.advance(600_000);
+		expect(h.sent).toHaveLength(0);
+	}));
+}
+
+test("a cancelled switch leaves future recovery cancellable in the original session", () => withHarness(h => {
+	h.stop();
+	h.emit("session_before_switch");
+	expect(h.listening).toBe(false);
+	h.stop(assistant(2));
+	expect(h.timers).toBe(1);
+	h.terminal("\u001b");
+	expect(h.timers).toBe(0);
+}));
+
+for (const event of ["session_switch", "session_branch", "session_tree"]) {
+	test(`${event} retains opt-in only for the same session`, () => withHarness(h => {
+		h.activity({ leafId: "rewound" });
+		h.emit(event);
+		h.stop();
+		expect(h.timers).toBe(1);
+		for (const sessionId of ["second", "session-one"]) {
+			h.activity({ sessionId });
+			h.emit(event);
+			expect(h.listening).toBe(false);
+			h.stop(assistant(2));
+			expect(h.timers).toBe(0);
+		}
+	}));
 }
 
 function recoveryTotals(h: Harness) {
@@ -194,6 +285,8 @@ for (const cancellation of ["off", "Esc", "Ctrl-C", "new input", "new turn", "se
 		else if (cancellation === "session transition") h.emit("session_before_switch");
 		else if (cancellation === "signal abort") signal.abort();
 		else h.emit("session_shutdown");
+		expect(h.listening).toBe(false);
+		expect(h.status.at(-1)).toBe("");
 		h.emit("agent_end", { messages: [message], willContinue: false });
 		h.advance(600_000);
 		expect(h.sent).toHaveLength(0);
@@ -308,6 +401,7 @@ for (const owner of ["auto_retry_start", "auto_compaction_start", "willContinue"
 		h.emit("agent_end", { messages: [success], willContinue: false });
 		h.stop(success);
 		h.emit("agent_end", { messages: [success], willContinue: false });
+		expect(h.listening).toBe(false);
 		const elapsedSeconds = Math.ceil((h.now - startedAt) / 1000);
 		const lastCompletedAt = new Date(h.now).toISOString();
 		h.emit("input", { text: "back" });
@@ -532,6 +626,7 @@ test("detached old agent_end cannot establish recovery in an empty new session",
 	h.emit("session_before_switch");
 	h.activity({ sessionId: "new-session" });
 	h.emit("session_switch");
+	h.command("on");
 	h.detached("agent_end", { messages: [oldFailure] });
 	h.advance(600_000);
 	expect(h.sent).toHaveLength(0);
@@ -592,6 +687,7 @@ test("a fork inheriting an unobserved old failure cannot acquire its detached re
 	h.activity({ sessionId: "fork-session" });
 	h.persist([inheritedFailure]);
 	h.emit("session_switch");
+	h.command("on");
 	h.detached("agent_end", { messages: [inheritedFailure] });
 	h.advance(600_000);
 	expect(h.sent).toHaveLength(0);

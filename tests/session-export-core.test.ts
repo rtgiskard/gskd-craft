@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { serializeTitleSlot } from "@oh-my-pi/pi-coding-agent/session/session-title-slot";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
@@ -25,7 +26,7 @@ async function fixture() {
 	}
 	async function session(member: string, cwd = options.cwd, extra: Record<string, unknown> = {}) {
 		const path = join(options.sourceDir, "sessions", member);
-		await put(path, JSON.stringify({ type: "title", title: "example", pad: " " }) + "\n"
+		await put(path, serializeTitleSlot({ title: "example", updatedAt: new Date(0).toISOString() })
 			+ JSON.stringify({ type: "session", version: 3, id: member, cwd, ...extra }) + "\n"
 			+ JSON.stringify({ type: "message", message: { role: "user", content: "original unredacted text" } }) + "\n");
 		return path;
@@ -60,6 +61,16 @@ async function unpack(result: ExportResult, root: string) {
 }
 
 describe("session export snapshot behavior", () => {
+	test("keeps a large multiline session header and complete events byte-exact", async () => {
+		const f = await fixture();
+		const path = await f.session("a/large.jsonl");
+		const content = serializeTitleSlot({ title: "Example", updatedAt: new Date(0).toISOString() }) + "\n  "
+			+ JSON.stringify({ type: "session", id: "large", cwd: f.options.cwd, title: "界".repeat(30000) }, null, 2)
+			+ '\n{"type":"message"}\n';
+		await writeFile(path, content + '{"partial":');
+		const result = await unpack(await exportSessions(f.options), f.root);
+		expect(await readFile(join(result.directory, "sessions/a/large.jsonl"), "utf8")).toBe(content);
+	});
 	test("selects project headers, nested children and artifacts, and only referenced blobs", async () => {
 		const f = await fixture();
 		const main = await f.session("encoded-project/main.jsonl");
@@ -76,7 +87,7 @@ describe("session export snapshot behavior", () => {
 		await f.put(join(f.options.sourceDir, "agent.db"), "credentials and settings");
 		await f.put(join(f.options.sourceDir, "auth.json"), "secret");
 		await f.put(join(f.options.cwd, "source.ts"), "project source");
-		const result = await exportSessions(f.options);
+		const result = await exportSessions({ ...f.options, sessionDir: join(f.options.sourceDir, "sessions/encoded-project") });
 		const archive = await unpack(result, f.root);
 		expect(archive.included.sort()).toEqual([
 			`blobs/${hash}`, "sessions/encoded-project/main.jsonl", "sessions/encoded-project/main/3.bash.log",
@@ -273,8 +284,10 @@ describe("session export snapshot behavior", () => {
 		const f = await fixture();
 		const path = await f.session("a/main.jsonl");
 		const complete = await readFile(path);
+		await f.put(join(f.options.sourceDir, "sessions/a/new.jsonl"), JSON.stringify({ type: "session", id: "new", cwd: f.options.cwd }));
 		await appendFile(path, '{"type":"message","text":"part');
 		const archive = await unpack(await exportSessions(f.options), f.root);
+		expect(archive.included).not.toContain("sessions/a/new.jsonl");
 		expect(await readFile(join(archive.directory, "sessions/a/main.jsonl"))).toEqual(complete);
 		expect((await readFile(path, "utf8")).endsWith('"part')).toBe(true);
 	});

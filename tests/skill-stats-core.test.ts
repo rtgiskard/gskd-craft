@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { StatsStore, statisticsSnapshot, summarize, type StatsEvent } from "../extensions/skill-stats-core";
+import { StatsStore, statisticsSnapshot, type StatsEvent } from "../extensions/skill-stats-core";
 
 const cleanups: Array<() => Promise<unknown> | unknown> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -96,7 +96,7 @@ describe("durable skill statistics", () => {
 		expect(store.events()).toHaveLength(6);
 	});
 
-	test("resolves tied decisions by committed order across writers, reopen, legacy databases and snapshots", async () => {
+	test("retains tied legacy decisions in committed order across writers, reopen and snapshots", async () => {
 		const f = await fixture();
 		await mkdir(join(f.root, "agent"));
 		const analysis = event("analysis", { kind: "analysis", data: {
@@ -133,16 +133,7 @@ describe("durable skill statistics", () => {
 		expect(reopened.events("/project")).toEqual(expected);
 		const snapshot = JSON.parse(JSON.stringify(statisticsSnapshot(f.path, "/project")));
 		expect(snapshot).toEqual({ version: 1, events: expected });
-		for (const records of [reopened.events(), snapshot.events]) {
-			const summary = summarize(records);
-			expect(summary).toContain("Events: 6; unique sessions: 1");
-			expect(summary).toContain("Explicit feedback: 0; model candidates: 3");
-			expect(summary).toContain("Candidate decisions: 1 confirmed, 1 rejected, 1 unconfirmed");
-			expect(summary).toContain("Candidate (rejected): Possibly missed a requirement");
-			expect(summary).toContain("Candidate (confirmed): Second candidate");
-			expect(summary).toContain("Candidate (unconfirmed): Undecided candidate");
-			expect(summary).toContain("Analysis coverage: 2 conversation fragments covered by completed runs");
-		}
+		expect(reopened.observations("/project", 0)).toEqual([]);
 	});
 
 	test("preserves existing profile permissions while tightening database and WAL files", async () => {
@@ -224,9 +215,14 @@ describe("read-only statistics snapshots", () => {
 });
 
 describe("source-grouped observational summary", () => {
-	test("separates skill sources, entries and references, sessions, and last read", () => {
+	async function summaryFor(events: StatsEvent[]) {
+		const store = (await fixture()).open();
+		for (const row of events) store.record(row);
+		return store.summary();
+	}
+	test("separates skill sources, entries and references, sessions, and last read", async () => {
 		const data = event("template").data;
-		const summary = summarize([
+		const summary = await summaryFor([
 			event("first"), event("reference", { at: 2000, data: { ...data, section: "reference", file: "/skills/gskd-review/references/details.md" } }),
 			event("second-session", { at: 3000, session: "session-two", agent: "Child" }),
 			event("different-source", { data: { ...data, source: "/another/gskd-review/SKILL.md" } }),
@@ -242,69 +238,18 @@ describe("source-grouped observational summary", () => {
 		expect(summary).toContain("Reads are observations, not evidence of skill success");
 	});
 
-	test("keeps explicit feedback and model candidates distinct and only uses completed analysis candidates", () => {
-		const summary = summarize([
-			event("read"), event("explicit", { kind: "feedback", data: { ...candidate, origin: "explicit", confirmed: true, text: "Actual user correction" } }),
-			event("model", { kind: "feedback", data: { ...candidate, origin: "model", confirmed: false, text: "Standalone model candidate" } }),
-			event("started", { kind: "analysis", data: { status: "started", entryIds: ["read"] } }),
-			event("completed", { kind: "analysis", data: { status: "completed", entryIds: ["read", "conversation-entry-1"],
-				coverage: { truncated: false }, candidates: [candidate] } }),
-			event("failed", { kind: "analysis", data: { status: "failed", entryIds: ["uncovered"], candidates: [{ ...candidate, text: "Discard failed" }] } }),
-			event("cancelled", { kind: "analysis", data: { status: "cancelled", entryIds: ["also-uncovered"], candidates: [{ ...candidate, text: "Discard cancelled" }] } }),
+	test("keeps old candidates and decisions out of current feedback", async () => {
+		const summary = await summaryFor([
+			event("explicit", { kind: "feedback", data: { ...candidate, origin: "explicit", text: "Actual user correction" } }),
+			event("legacy", { kind: "analysis", data: { status: "completed", candidates: [candidate] } }),
+			event("decision", { kind: "feedback", data: { ...candidate, origin: "model", decision: "confirm" } }),
 		]);
-		expect(summary).toContain("Explicit feedback: 1; model candidates: 2");
 		expect(summary).toContain("Explicit: Actual user correction");
-		expect(summary).toContain("Candidate (unconfirmed): Standalone model candidate");
-		expect(summary).toContain("Candidate (unconfirmed): Possibly missed a requirement");
-		expect(summary).toContain("Evidence: conversation-entry-1");
-		expect(summary).not.toContain("Discard failed");
-		expect(summary).not.toContain("Discard cancelled");
-		expect(summary).toContain("Analysis: 1 started, 1 completed, 1 failed, 1 cancelled");
-		expect(summary).toContain("Analysis coverage: 2 conversation fragments covered by completed runs");
-		expect(summary).toContain('Coverage detail: {"truncated":false}');
-		expect(summary).toContain("model candidates are not explicit user feedback");
+		expect(summary).not.toContain(candidate.text);
 	});
 
-	test("counts fragment coverage per session while deduplicating repeated analysis of the same session", () => {
-		const completed = (id: string, session: string, entryIds: string[]) => event(id, {
-			kind: "analysis", session, data: { status: "completed", entryIds },
-		});
-		const records = [
-			completed("first", "session-one", ["entry#0", "entry#0", "entry#1"]),
-			completed("repeated", "session-one", ["entry#0"]),
-			completed("other-session", "session-two", ["entry#0"]),
-		];
-		expect(summarize(records.slice(0, 2))).toContain("Analysis coverage: 2 conversation fragments covered by completed runs");
-		expect(summarize(records)).toContain("Analysis coverage: 3 conversation fragments covered by completed runs");
-	});
-
-	test("resolves the latest candidate decision without counting confirmations as new candidates", () => {
-		const analysis = event("analysis", { kind: "analysis", at: 1000, data: {
-			status: "completed", entryIds: ["message#0"], candidates: [candidate,
-				{ ...candidate, text: "Rejected candidate" }, { ...candidate, text: "Undecided candidate" }],
-		} });
-		function decision(id: string, index: number, at: number, value: "confirm" | "reject") {
-			return event(id, { kind: "feedback", at, data: { ...candidate, candidateId: `analysis:${index}`,
-				origin: "model", confirmed: value === "confirm", decision: value } });
-		}
-		const summary = summarize([
-			decision("confirm-first-again", 0, 4000, "confirm"),
-			decision("reject-second", 1, 5000, "reject"),
-			analysis,
-			decision("confirm-first", 0, 3000, "confirm"),
-			decision("confirm-second-stale", 1, 2000, "confirm"),
-			decision("reject-nonexistent", 99, 6000, "reject"),
-		]);
-		expect(summary).toContain("Explicit feedback: 0; model candidates: 3");
-		expect(summary).toContain("Candidate decisions: 1 confirmed, 1 rejected, 1 unconfirmed");
-		expect(summary).toContain("Candidate (confirmed): Possibly missed a requirement");
-		expect(summary).toContain("Candidate (rejected): Rejected candidate");
-		expect(summary).toContain("Candidate (unconfirmed): Undecided candidate");
-		expect(summary.match(/Candidate \(/g)).toHaveLength(3);
-	});
-
-	test("does not equate availability with a read or an unknown feedback origin with explicit input", () => {
-		const summary = summarize([
+	test("does not equate availability with a read or an unknown feedback origin with explicit input", async () => {
+		const summary = await summaryFor([
 			event("available", { kind: "availability", data: { skills: [{ name: "unused", source: "/unused/SKILL.md" }] } }),
 			event("unknown-feedback", { kind: "feedback", data: { ...candidate, text: "Not attributed" } }),
 		]);
@@ -314,11 +259,9 @@ describe("source-grouped observational summary", () => {
 		expect(summary).not.toContain("unused [");
 	});
 
-	test("handles an empty log without claiming successful analysis", () => {
-		const summary = summarize([]);
+	test("reports an empty observation log", async () => {
+		const summary = await summaryFor([]);
 		expect(summary).toContain("Events: 0; unique sessions: 0");
-		expect(summary).toContain("Analysis: 0 started, 0 completed, 0 failed, 0 cancelled");
-		expect(summary).toContain("Analysis coverage: 0 conversation fragments covered by completed runs");
 		expect(summary).toContain("No skill reads or attributed feedback recorded.");
 	});
 });

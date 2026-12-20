@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { StatsStore, statisticsSnapshot, summarize, type StatsEvent } from "../extensions/skill-stats-core";
+import { StatsStore, statisticsSnapshot, type StatsEvent } from "../extensions/skill-stats-core";
 
-test("a hand-counted ledger reconciles reads, sources, sessions, decisions and coverage after reopen", async () => {
+test("current observations exclude legacy analysis while snapshots preserve the entire ledger", async () => {
  const root = await mkdtemp(join(tmpdir(), "gskd-ledger-"));
  const path = join(root, "stats.sqlite");
  let store = new StatsStore(path);
@@ -38,19 +38,17 @@ test("a hand-counted ledger reconciles reads, sources, sessions, decisions and c
   expect(store.events().filter(event => event.kind === "read")).toHaveLength(7);
   const reads = project.filter(event => event.kind === "read" && event.data.skill === "alpha" && event.data.source === "/one/SKILL.md");
   expect(reads.reduce((sum, event) => sum + Number(event.data.bytes), 0)).toBe(200);
-  const output = summarize(project);
+  const output = store.summary("/project");
   expect(output).toContain("Reads: 3 entry, 1 reference; unique sessions: 2");
   expect(output).toContain("Repeated sessions: 1; repeat reads: 2");
   expect(output).toContain("alpha [/two/SKILL.md]");
-  expect(output).toContain("Events: 16; unique sessions: 2;");
-  expect(output).toContain("Analysis: 1 started, 3 completed, 1 failed, 1 cancelled");
-  expect(output).toContain("Analysis coverage: 4 conversation fragments");
-  expect(output).toContain("Candidate decisions: 1 confirmed, 1 rejected, 1 unconfirmed");
+  expect(output).toContain("Events: 7; unique sessions: 2;");
   expect(output).toContain("Explicit: first  line\n\tcode");
-  const exported = summarize(statisticsSnapshot(path, "/project").events);
-  expect(exported).toContain("Reads: 3 entry, 1 reference; unique sessions: 2");
-  expect(exported).toContain("Analysis coverage: 4 conversation fragments");
-  expect(exported).toContain("Candidate decisions: 1 confirmed, 1 rejected, 1 unconfirmed");
-  expect(exported).toContain("Events: 16; unique sessions: 2;");
+  expect(statisticsSnapshot(path, "/project").events).toEqual(project);
+  expect(store.observations("/project", 0, "alpha", true).map(event => event.id)).toEqual(["raw"]);
+  expect(store.observations("/project", 3000, "alpha").map(event => event.id)).toEqual(["c", "d", "e", "raw"]);
+  expect(store.observations(undefined, 4000, "alpha").map(event => event.id)).toEqual(["d", "e", "g", "raw"]);
+  for (let i = 0; i < 8; i++) store.record(read(`extra-${i}`, 6000 + i, 1, "entry", "/one/SKILL.md", `skill-${i}`, { branch: i === 6 ? "other" : "leaf" }));
+  expect(store.nearbyReads("/project", "s1", new Set(["leaf"])).map(item => item.skill)).toEqual(["skill-2", "skill-3", "skill-4", "skill-5", "skill-7"]);
  } finally { store.close(); await rm(root, { recursive: true, force: true }); }
 });

@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { createAgentSession, SessionManager, Settings, AgentRegistry } from "@oh-my-pi/pi-coding-agent";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
-import { StatsStore, statisticsSnapshot, summarize } from ${JSON.stringify(pathToFileURL(resolve(import.meta.dir, "../extensions/skill-stats-core.ts")).href)};
+import { StatsStore, statisticsSnapshot } from ${JSON.stringify(pathToFileURL(resolve(import.meta.dir, "../extensions/skill-stats-core.ts")).href)};
 import insights from ${JSON.stringify(pathToFileURL(resolve(import.meta.dir, "../extensions/skill-insights.ts")).href)};
 const root = process.env.REVIEW_PROJECT;
 const a = root + "/a", b = root + "/b";
@@ -61,15 +61,25 @@ try {
  await runner.emitToolCall(call);
  await runner.emitToolResult({ ...receipt, content: [{ type: "text", text: "duplicate replacement" }] });
  assert.deepEqual(ledger.events(b).filter(row => row.kind === "read"), [first]);
+ // A same-turn move must not attribute subsequent filesystem reads to the old registration.
+ const moved = b + "/moved/SKILL.md";
+ commandProvenance = [{ name: "skill:review", source: "skill", path: moved }];
+ for (const path of [source, moved]) {
+  const input = { path }, toolCallId = "file:" + path;
+  await runner.emitToolCall({ ...call, input, toolCallId });
+  await runner.emitToolResult({ ...receipt, input, toolCallId, details: { resolvedPath: path, meta: { source: { type: "path", value: path } } } });
+ }
+ const reads = ledger.events(b).filter(row => row.kind === "read");
+ assert.deepEqual(reads.map(row => row.data.source), [source, moved]);
  await runner.emitToolCall({ ...call, toolCallId: "read-pending" });
  const closedBefore = closed.size;
  await sub.dispose(); sub = undefined;
  assert.equal(closed.size, closedBefore + 1, "Subagent shutdown closes its owned SQLite connection");
  await runner.emitToolResult({ ...receipt, toolCallId: "read-pending" });
- assert.deepEqual(ledger.events(b).filter(row => row.kind === "read"), [first]);
+ assert.deepEqual(ledger.events(b).filter(row => row.kind === "read"), reads);
  const exported = statisticsSnapshot(dbPath, b);
  assert.deepEqual(exported.events, ledger.events(b));
- assert(summarize(exported.events).includes("Reads: 1 entry, 0 reference"));
+ assert(ledger.summary(b).includes("Reads: 1 entry, 0 reference"));
  assert.deepEqual(errors, []);
 } finally {
  await main?.dispose(); await sub?.dispose(); ledger.close();

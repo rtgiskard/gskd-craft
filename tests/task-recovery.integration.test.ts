@@ -168,6 +168,7 @@ describe("real CLI recovery against loopback Responses SSE (no paid provider)", 
 				return "completion-artifact-receipt";
 			} }] );
 		try {
+			await f.command("/gskd-recovery on");
 			await f.client.prompt("Perform the task, commit the effect exactly once, then finish the artifact.");
 			await until(() => f.errors.length === 1, "first real failed model stream");
 			const before = await f.client.getMessages();
@@ -191,6 +192,7 @@ describe("real CLI recovery against loopback Responses SSE (no paid provider)", 
 	for (const action of ["off", "new input"] as const) test.concurrent(`${action} invalidates the old pending recovery`, async () => {
 		const f = await fixture((_request, index) => index === 1 ? textResponse("partial old task", false) : textResponse("NEW_INPUT_COMPLETE"));
 		try {
+			await f.command("/gskd-recovery on");
 			await f.client.prompt("Old task");
 			await until(() => f.errors.length === 1, "old task failure");
 			if (action === "off") await f.command("/gskd-recovery off");
@@ -208,6 +210,7 @@ describe("real CLI recovery against loopback Responses SSE (no paid provider)", 
 	test.concurrent("hard provider errors and repeated status commands never wake a model", async () => {
 		const f = await fixture(() => Response.json({ error: { type: "invalid_request_error", code: "invalid_api_key", message: "invalid API key" } }, { status: 401 }));
 		try {
+			await f.command("/gskd-recovery on");
 			await f.command("/gskd-recovery status");
 			expect(f.requests).toHaveLength(0);
 			await f.client.prompt("Task with a hard provider error");
