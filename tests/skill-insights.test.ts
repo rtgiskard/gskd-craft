@@ -1,10 +1,36 @@
 import { describe, expect, test } from "bun:test";
 import { identifySkillRead } from "../extensions/skill-insights";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 
 describe("skill read ownership", () => {
+	test("checkout reads retain the linked registration without guessing between aliases or copies", async () => {
+		const root = await mkdtemp(join(tmpdir(), "gskd-linked-"));
+		try {
+			const checkout = join(root, "checkout");
+			const entry = join(checkout, "SKILL.md");
+			const reference = join(checkout, "references", "example.md");
+			await mkdir(dirname(reference), { recursive: true });
+			await writeFile(entry, "# Review");
+			await writeFile(reference, "# Example");
+			await symlink(checkout, join(root, "plugin"));
+			const source = join(root, "plugin", "SKILL.md");
+			const commands = [{ name: "skill:review", path: source }];
+			const read = (file: string) => identifySkillRead(file, { resolvedPath: file }, commands);
+			expect(await read(entry)).toMatchObject({ skill: "review", source, section: "entry" });
+			expect(await read(reference)).toMatchObject({ skill: "review", source, section: "reference" });
+			const copy = join(root, "SKILL.md");
+			await writeFile(copy, "# Review");
+			expect(await read(copy)).toBeUndefined();
+			await symlink(checkout, join(root, "other"));
+			commands.push({ name: "skill:other", path: join(root, "other", "SKILL.md") });
+			expect(await read(entry)).toBeUndefined();
+			expect(await read(reference)).toBeUndefined();
+			expect(await read(source)).toMatchObject({ skill: "review", source, section: "entry" });
+		} finally { await rm(root, { recursive: true, force: true }); }
+	});
+
 	test("raw and reference reads retain one owner even without slash commands or matching directory names", async () => {
 		const root = await mkdtemp(join(tmpdir(), "gskd-insights-provenance-"));
 		try {

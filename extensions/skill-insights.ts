@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, relative, isAbsolute, sep } from "node:path";
-import { stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { StatsStore, type StatsEvent } from "./skill-stats-core";
@@ -10,6 +10,14 @@ const object = (value: unknown): value is Record<string, unknown> => value !== n
 const clean = (text: string) => text.replace(/[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, " ");
 const help = "/gskd-insights [--all] [skill] [--since YYYY-MM-DD]\n/gskd-insights feedback [+|-] [--skill NAME] <text>\n/gskd-insights feedback list [skill]";
 
+async function physicalPath(path: string) {
+	try { return await realpath(path); }
+	catch (error) {
+		if (object(error) && ["ENOENT", "ENOTDIR", "EACCES", "ELOOP"].includes(String(error.code))) return undefined;
+		throw error;
+	}
+}
+
 /** Use host provenance, never a marker that ordinary file contents can imitate. */
 export async function identifySkillRead(input: string, details: unknown, commands: { name: string; path?: string }[]) {
 	if (!object(details) || details.isDirectory === true) return undefined;
@@ -18,22 +26,33 @@ export async function identifySkillRead(input: string, details: unknown, command
 	if (!target || !isAbsolute(target)) return undefined;
 	const internal = meta?.type === "internal" && typeof meta.value === "string" && meta.value.startsWith("skill://") ? meta.value : undefined;
 	const uri = internal ? InternalUrlRouter.instance().split(internal).path : undefined;
-	function identity(skill: string, source: string) {
-		return { skill, source, file: input, section: target === source ? "entry" : "reference" };
+	function identity(skill: string, source: string, entry = target === source) {
+		return { skill, source, file: input, section: entry ? "entry" : "reference" };
 	}
 	if (!uri) {
-		let owner: { skill: string; source: string; depth: number } | undefined;
-		for (const { name, path } of commands) {
-			if (!path) continue;
-			if (path === target) return identity(name.replace(/^skill:/, ""), path);
-			const directory = dirname(path);
-			if (owner && owner.depth >= directory.length) continue;
-			const part = relative(directory, target);
-			if (!isAbsolute(part) && part !== ".." && !part.startsWith(`..${sep}`)) {
-				owner = { skill: name.replace(/^skill:/, ""), source: path, depth: directory.length };
+		// Prefer the registered namespace. A linked plugin can also be read through
+		// its checkout; resolve only misses and never cache across relinks.
+		function match(file: string, directories?: (string | undefined)[]) {
+			let owner, depth = -1;
+			for (const [index, { name, path }] of commands.entries()) {
+				if (!path) continue;
+				const directory = directories ? directories[index] : dirname(path);
+				if (!directory || directory.length < depth) continue;
+				const part = relative(directory, file);
+				if (isAbsolute(part) || part === ".." || part.startsWith(`..${sep}`)) continue;
+				const entry = directories ? join(directory, "SKILL.md") === file : path === file;
+				if (!directories && entry) return identity(name.replace(/^skill:/, ""), path);
+				owner = depth === directory.length ? undefined : identity(name.replace(/^skill:/, ""), path, entry);
+				depth = directory.length;
 			}
+			return owner;
 		}
-		return owner && identity(owner.skill, owner.source);
+		const direct = match(target);
+		if (direct || !commands.length) return direct;
+		const file = await physicalPath(target);
+		if (!file) return undefined;
+		const directories = await Promise.all(commands.map(({ path }) => path ? physicalPath(dirname(path)) : undefined));
+		return match(file, directories);
 	}
 
 	// The host can rediscover a moved installation during the read itself. A cached
